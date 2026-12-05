@@ -1150,6 +1150,11 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
                         let events = EventStore::open(&path)?;
                         mcp::serve_live(io::stdin().lock(),io::stdout().lock(),events,plugin)?;
                     }
+                    ArchiveConfig::Live(path) if !live_tool => {
+                        let events = EventStore::open(&path)?;
+                        let store = Store::open_live(events.clone())?;
+                        mcp::serve_live_read(io::stdin().lock(),io::stdout().lock(),events,store,plugin)?;
+                    }
                     _ => return Err(invalid("MCP grant does not authorize this archive mode").into()),
                 }
             } else {

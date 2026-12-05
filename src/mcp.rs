@@ -375,6 +375,8 @@ fn valid_id(id: &Value) -> bool {
 enum Archive {
     Snapshot(Snapshot, Store),
     Live(EventStore),
+    /// Read tools over the live archive, so results are never older than the last sync.
+    LiveRead(EventStore, Store),
 }
 
 /// Run detached snapshot MCP on pipes. CLI authenticates the supplied plugin.
@@ -395,6 +397,11 @@ pub fn serve_live(input: impl BufRead, output: impl Write, events: EventStore, p
     serve_archive(input,output,Archive::Live(events),plugin)
 }
 
+/// Run the four read-only message tools against a native-live archive on pipes.
+pub fn serve_live_read(input: impl BufRead, output: impl Write, events: EventStore, store: Store, plugin: Plugin) -> io::Result<()> {
+    serve_archive(input,output,Archive::LiveRead(events,store),plugin)
+}
+
 fn serve_archive(
     mut input: impl BufRead, mut output: impl Write, archive: Archive, plugin: Plugin,
 ) -> io::Result<()> {
@@ -407,8 +414,10 @@ fn serve_archive(
     let live_tool = incoming || note;
     let available = match &archive {
         Archive::Live(_) => scope.is_some() && live_tool && plugin.permissions.len() == 1,
-        Archive::Snapshot(..) => !live_tool && (plugin.kind == PluginKind::Tool || scope.is_some()),
+        Archive::Snapshot(..) | Archive::LiveRead(..) => !live_tool && (plugin.kind == PluginKind::Tool || scope.is_some()),
     };
+    // Resources, prompts and the source-status tool are projections of a detached snapshot.
+    let snapshot_only = matches!(archive, Archive::Snapshot(..));
     if !available {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied,"MCP grant does not authorize this archive mode"));
     }
@@ -479,7 +488,7 @@ fn serve_archive(
                     session = Session::Initializing;
                     structured = matches!(protocol, DEFAULT_PROTOCOL | "2025-06-18");
                     let mut capabilities = json!({"tools":{"listChanged":false}});
-                    if scope.is_some() && !live_tool {
+                    if scope.is_some() && !live_tool && snapshot_only {
                         capabilities["resources"] = json!({"listChanged":false,"subscribe":false});
                         if plugin.permissions.contains(&Permission::McpPrompts) {
                             capabilities["prompts"] = json!({"listChanged":false});
@@ -523,18 +532,19 @@ fn serve_archive(
                     .filter(|tool| plugin.permissions.contains(&tool.permission()))
                     .map(|tool| tool.definition(structured,scope))
                     .collect();
-                if let Some(scope) = scope.filter(|_| plugin.permissions.contains(&Permission::McpSources)) {
+                if let Some(scope) = scope.filter(|_| snapshot_only && plugin.permissions.contains(&Permission::McpSources)) {
                     tools.push(mcp_scoped::status_tool(scope,structured));
                 }
                 result(id, json!({"tools":tools}))
             }
             "tools/list" | "ping" => error(id, -32602, "Invalid params."),
             "tools/call" => match &archive {
-                Archive::Snapshot(snapshot,store) => call(id, params, snapshot, store, &plugin, scope, structured),
+                Archive::Snapshot(snapshot,store) => call(id, params, Some(snapshot), &|| snapshot.verify().is_ok(), store, &plugin, scope, structured),
+                Archive::LiveRead(events,store) => call(id, params, None, &|| events.verify().is_ok(), store, &plugin, scope, structured),
                 Archive::Live(events) => call_live(id,params,events,&plugin,scope.unwrap(),structured),
             },
             "resources/list" | "resources/templates/list" | "resources/read" | "prompts/list" | "prompts/get"
-                if scope.is_some() && !live_tool => {
+                if scope.is_some() && !live_tool && snapshot_only => {
                 let Archive::Snapshot(snapshot,store) = &archive else { unreachable!() };
                 match mcp_scoped::dispatch(method,params,snapshot,store,&plugin,scope.unwrap()) {
                     Ok(value) => result(id,value),
@@ -574,7 +584,8 @@ fn call_live(id: Value, params: Option<&Value>, events: &EventStore,
 fn call(
     id: Value,
     params: Option<&Value>,
-    snapshot: &Snapshot,
+    snapshot: Option<&Snapshot>,
+    verify: &dyn Fn() -> bool,
     store: &Store,
     plugin: &Plugin,
     scope: Option<&AccountScope>,
@@ -599,7 +610,7 @@ fn call(
         return error(id, -32602, "Invalid tool call metadata.");
     }
     if name == mcp_scoped::STATUS {
-        let Some(scope) = scope.filter(|_| plugin.permissions.contains(&Permission::McpSources)) else {
+        let (Some(snapshot), Some(scope)) = (snapshot, scope.filter(|_| plugin.permissions.contains(&Permission::McpSources))) else {
             return error(id,-32602,"Unknown or ungranted tool.");
         };
         if !mcp_scoped::status_args(&args,scope) { return tool_error(id,"Invalid or ungranted account scope."); }
@@ -627,8 +638,8 @@ fn call(
         Err(message) => return tool_error(id, message),
     };
     q.account_scoped = scope.is_some();
-    if snapshot.verify().is_err() {
-        return tool_error(id, "Snapshot is no longer available.");
+    if !verify() {
+        return tool_error(id, "Archive is no longer available.");
     }
     let mut value = match tool.call(store, &q) {
         Ok(value) => value,
@@ -641,8 +652,8 @@ fn call(
         }
         Err(_) => return tool_error(id, "Local query failed."),
     };
-    if snapshot.verify().is_err() {
-        return tool_error(id, "Snapshot is no longer available.");
+    if !verify() {
+        return tool_error(id, "Archive is no longer available.");
     }
     if let Some(scope) = scope { mcp_scoped::redact_page(&mut value,scope); }
     tool_result(id,value,structured)

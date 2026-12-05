@@ -1305,7 +1305,7 @@ pub fn live_router_with_imported_media(
 ) -> Result<Router, &'static str> {
     if !link.matches_archive(&events) { return Err("live media link unavailable"); }
     router_impl_with_addons(address, Archive::Live(events), store, plugins,
-        HostAddons{imported_media:Some(link)})
+        HostAddons{imported_media:Some(link),webui_dir:None})
 }
 
 #[cfg(target_os = "linux")]

@@ -745,3 +745,39 @@ fn incoming_sequence_and_desktop_journal_roll_back_on_aborted_ingest() {
     assert_eq!(data["cursor"],cursor);
     assert_eq!(data["messages"],json!([]));
 }
+
+#[test]
+fn live_read_grant_searches_and_sees_messages_ingested_after_start() {
+    let fixture = LiveFixture::new();
+    let (token, hash) = generate_token().unwrap();
+    let grants = fixture.dir.path().join("read-grants.json");
+    fs::write(&grants, serde_json::to_vec(&json!({"version":1,"grants":[
+        {"id":"live.read","kind":"tool","permissions":["conversations.read","messages.read"],"token_sha256":hash}
+    ]})).unwrap()).unwrap();
+    fixture.ingest("alpha", "m1", "b1", false, "first needle");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_local-message-hub-rs"));
+    command.args(["mcp", "--live"]).arg(fixture.archive.path().parent().unwrap())
+        .arg("--grants").arg(&grants).args(["--plugin-id", "live.read"])
+        .env("LMH_PLUGIN_TOKEN", &token);
+    let mut child = Proc::new(command);
+    child.initialize("2025-11-25");
+
+    let tools = child.rpc(2, "tools/list", json!({}));
+    let mut names: Vec<&str> = tools["result"]["tools"].as_array().unwrap()
+        .iter().map(|t| t["name"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["list_conversations", "list_messages", "search_messages"]);
+
+    let first = child.call(3, "search_messages", json!({"query": "needle"}));
+    assert_eq!(structured(&first)["total"], 1, "{first}");
+    // A sync that lands while the session is open must be visible without any re-index.
+    fixture.ingest("alpha", "m2", "b2", false, "second needle");
+    let second = child.call(4, "search_messages", json!({"query": "needle"}));
+    assert_eq!(structured(&second)["total"], 2, "{second}");
+    let conversations = child.call(5, "list_conversations", json!({}));
+    assert_eq!(structured(&conversations)["total"], 1, "{conversations}");
+
+    // Contacts were not granted.
+    let denied = child.call(6, "list_contacts", json!({}));
+    assert!(denied.get("error").is_some(), "{denied}");
+}
