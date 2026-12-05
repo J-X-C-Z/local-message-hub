@@ -107,7 +107,7 @@ const USAGE: &str = "Usage:
   local-message-hub-rs desktop-supervise --snapshot <index.sqlite3> --grants <private-plugins.json> (Linux, macOS or Windows)
   local-message-hub-rs desktop-supervise --live <native-directory> --grants <private-plugins.json> (Linux, macOS or Windows; ordinary archive)
   local-message-hub-rs desktop-supervise --media-bundle <private-directory> --grants <private-plugins.json> (Linux only)
-  local-message-hub-rs mcp (--snapshot <index.sqlite3> | --live <native-directory>) --grants <plugins.json> --plugin-id <id>
+  local-message-hub-rs mcp (--snapshot <index.sqlite3> | --live <native-directory> [--wechat-config <path>] [--qq-config <path>] [--wecom-config <path>]) --grants <plugins.json> --plugin-id <id>
 The MCP launcher supplies its tool plugin token through LMH_PLUGIN_TOKEN.";
 
 fn invalid(message: &str) -> io::Error {
@@ -167,13 +167,13 @@ fn parse(mode: Mode, mut args: impl Iterator<Item = OsString>) -> io::Result<Con
             Some("--live-imported-media-link") if mode == Mode::Http && live_imported_media_link.is_none() => {
                 live_imported_media_link = Some(PathBuf::from(value));
             }
-            Some("--wechat-config") if mode == Mode::Http && wechat_config.is_none() => {
+            Some("--wechat-config") if matches!(mode, Mode::Http | Mode::Mcp) && wechat_config.is_none() => {
                 wechat_config = Some(PathBuf::from(value));
             }
-            Some("--qq-config") if mode == Mode::Http && qq_config.is_none() => {
+            Some("--qq-config") if matches!(mode, Mode::Http | Mode::Mcp) && qq_config.is_none() => {
                 qq_config = Some(PathBuf::from(value));
             }
-            Some("--wecom-config") if mode == Mode::Http && wecom_config.is_none() => {
+            Some("--wecom-config") if matches!(mode, Mode::Http | Mode::Mcp) && wecom_config.is_none() => {
                 wecom_config = Some(PathBuf::from(value));
             }
             Some("--webui-dir") if mode == Mode::Http && webui_dir.is_none() => {
@@ -1153,7 +1153,12 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
                     ArchiveConfig::Live(path) if !live_tool => {
                         let events = EventStore::open(&path)?;
                         let store = Store::open_live(events.clone())?;
-                        mcp::serve_live_read(io::stdin().lock(),io::stdout().lock(),events,store,plugin)?;
+                        let sync_config = local_message_hub_rs::mcp_sync::LiveSyncConfig {
+                            wechat_config: config.wechat_config,
+                            qq_config: config.qq_config,
+                            wecom_config: config.wecom_config,
+                        };
+                        mcp::serve_live_read_with_sync(io::stdin().lock(), io::stdout().lock(), events, store, plugin, sync_config)?;
                     }
                     _ => return Err(invalid("MCP grant does not authorize this archive mode").into()),
                 }

@@ -346,9 +346,15 @@ impl Store {
             conditions.push("c.id COLLATE BINARY = ?", id.to_owned());
         } else {
             conditions.scope("c.platform", q.platform());
-            if q.account_scoped {
+            if q.account_scoped || (!q.account_id.is_empty() && q.platform() != "all") {
                 conditions.push("c.account_id = ?", q.account_id.clone());
             }
+        }
+        if let Some(start) = parse_bound(&q.start, false)? {
+            conditions.push("c.last_timestamp >= ?", start);
+        }
+        if let Some(end) = parse_bound(&q.end, true)? {
+            conditions.push("c.last_timestamp <= ?", end);
         }
         if !q.q.is_empty() {
             conditions.push("c.title LIKE ? ESCAPE '\\'", like(&q.q));

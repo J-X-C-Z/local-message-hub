@@ -36,6 +36,8 @@ pub enum Permission {
     McpIncoming,
     #[serde(rename = "mcp.conversation_note.write")]
     McpConversationNote,
+    #[serde(rename = "mcp.sync.run")]
+    McpSync,
     #[serde(rename = "legacy.http.read")]
     LegacyHttp,
     #[serde(rename = "legacy.browser.read")]
@@ -301,6 +303,10 @@ impl Plugins {
                     || !permissions.contains(&Permission::Messages) || !permissions.contains(&Permission::MessageExport)) {
                 return Err(ConfigError::Invalid);
             }
+            if permissions.contains(&Permission::McpSync)
+                && !matches!(grant.kind, PluginKind::Tool | PluginKind::ScopedTool) {
+                return Err(ConfigError::Invalid);
+            }
             let mcp_permissions = [Permission::McpSources, Permission::McpPrompts, Permission::McpIncoming, Permission::McpConversationNote];
             if grant.kind == PluginKind::ScopedTool {
                 if grant.account_scope.as_ref().is_none_or(|scope| matches!(scope.account_id.as_str(),"."|".."))
@@ -309,8 +315,9 @@ impl Plugins {
                     } else if permissions.contains(&Permission::McpConversationNote) {
                         permissions.len() != 1
                     } else {
-                        permissions.iter().any(|p| !matches!(p, Permission::Messages | Permission::McpSources | Permission::McpPrompts))
+                        permissions.iter().any(|p| !matches!(p, Permission::Messages | Permission::McpSources | Permission::McpPrompts | Permission::McpSync))
                             || (!permissions.contains(&Permission::Messages)
+                                && !permissions.contains(&Permission::McpSync)
                                 && (!permissions.contains(&Permission::McpSources) || permissions.contains(&Permission::McpPrompts)))
                     }
                 {
@@ -691,5 +698,34 @@ mod tests {
         duplicate_key["grants"][1]["token_sha256"] = json!(two_hash);
         duplicate_key["grants"][1]["permissions"] = json!(["messages.write"]);
         assert!(Plugins::parse(&serde_json::to_vec(&duplicate_key).unwrap()).is_err());
+    }
+
+    #[test]
+    fn mcp_sync_permission_is_allowed_for_tool_and_scoped_tool_only() {
+        let (_, hash) = generate_token().unwrap();
+        let parses = |grant: Value| {
+            Plugins::parse(&serde_json::to_vec(&json!({"version":1,"grants":[grant]})).unwrap())
+                .is_ok()
+        };
+        assert!(parses(json!({
+            "id": "sync.tool",
+            "kind": "tool",
+            "token_sha256": hash,
+            "permissions": ["messages.read", "mcp.sync.run"]
+        })));
+        assert!(parses(json!({
+            "id": "sync.scoped",
+            "kind": "scoped-tool",
+            "token_sha256": hash,
+            "account_scope": {"platform": "wechat", "account_id": "owner"},
+            "permissions": ["mcp.sync.run"]
+        })));
+        assert!(!parses(json!({
+            "id": "sync.desktop",
+            "kind": "desktop",
+            "token_sha256": hash,
+            "account_scope": {"platform": "wechat", "account_id": "owner"},
+            "permissions": ["messages.read", "mcp.sync.run"]
+        })));
     }
 }

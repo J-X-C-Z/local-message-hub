@@ -174,7 +174,7 @@ fn native_stdio_negotiates_scopes_and_rejects_cross_scope_cursor() {
         .collect();
     assert_eq!(
         names,
-        ["list_conversations", "list_messages", "search_messages"]
+        ["list_conversations", "list_messages", "search_messages", "get_message_context"]
     );
     assert_eq!(
         child.call(4, "list_contacts", json!({}))["error"]["code"],
@@ -434,7 +434,7 @@ fn scoped_stdio_discovers_and_reads_only_exact_account_under_all_supported_revis
         let manifest=p.rpc(2,"tools/list",json!({}));
         let names:Vec<_>=manifest["result"]["tools"].as_array().unwrap().iter()
             .map(|tool| tool["name"].as_str().unwrap()).collect();
-        assert_eq!(names,vec!["list_messages","search_messages","get_source_status"]);
+        assert_eq!(names,vec!["list_messages","search_messages","get_message_context","get_source_status"]);
         let resources=p.rpc(3,"resources/list",json!({}));
         assert_eq!(resources["result"]["resources"][0]["uri"],"lmh://sources");
         let templates=p.rpc(4,"resources/templates/list",json!({}));
@@ -766,7 +766,7 @@ fn live_read_grant_searches_and_sees_messages_ingested_after_start() {
     let mut names: Vec<&str> = tools["result"]["tools"].as_array().unwrap()
         .iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort_unstable();
-    assert_eq!(names, ["list_conversations", "list_messages", "search_messages"]);
+    assert_eq!(names, ["get_message_context", "list_conversations", "list_messages", "search_messages"]);
 
     let first = child.call(3, "search_messages", json!({"query": "needle"}));
     assert_eq!(structured(&first)["total"], 1, "{first}");
@@ -780,4 +780,163 @@ fn live_read_grant_searches_and_sees_messages_ingested_after_start() {
     // Contacts were not granted.
     let denied = child.call(6, "list_contacts", json!({}));
     assert!(denied.get("error").is_some(), "{denied}");
+}
+
+#[test]
+fn live_read_scoped_grant_exposes_status_resources_prompts_and_context() {
+    let fixture = LiveFixture::new();
+    let (token, hash) = generate_token().unwrap();
+    let grants = fixture.dir.path().join("live-scoped-grants.json");
+    fs::write(
+        &grants,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "grants": [{
+                "id": "live.scoped",
+                "kind": "scoped-tool",
+                "account_scope": {"platform": "qq", "account_id": "alpha"},
+                "permissions": ["messages.read", "mcp.sources.read", "mcp.prompts.read"],
+                "token_sha256": hash
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fixture.ingest("alpha", "m1", "b1", false, "first context");
+    fixture.ingest("alpha", "m2", "b2", false, "target context");
+    fixture.ingest("alpha", "m3", "b3", false, "after context");
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_local-message-hub-rs"));
+    command
+        .args(["mcp", "--live"])
+        .arg(fixture.archive.path().parent().unwrap())
+        .arg("--grants")
+        .arg(&grants)
+        .args(["--plugin-id", "live.scoped"])
+        .env("LMH_PLUGIN_TOKEN", &token);
+    let mut child = Proc::new(command);
+    let init = child.initialize("2025-11-25");
+    assert_eq!(init["result"]["capabilities"]["resources"]["subscribe"], false);
+    assert_eq!(init["result"]["capabilities"]["prompts"]["listChanged"], false);
+
+    let tools = child.rpc(2, "tools/list", json!({}));
+    let names: Vec<_> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["list_messages", "search_messages", "get_message_context", "get_source_status"]
+    );
+
+    let status = child.call(3, "get_source_status", json!({}));
+    assert_eq!(structured(&status)["items"][0]["state"], "live");
+    assert_eq!(structured(&status)["items"][0]["message_count"], 3);
+
+    let resources = child.rpc(4, "resources/list", json!({}));
+    assert_eq!(resources["result"]["resources"][0]["uri"], "lmh://sources");
+    let src_read = child.rpc(5, "resources/read", json!({"uri": "lmh://sources"}));
+    assert_eq!(resource_text(&src_read)["items"][0]["message_count"], 3);
+
+    let msg_read = child.rpc(6, "resources/read", json!({"uri": "lmh://message/qq/alpha/m2"}));
+    assert_eq!(resource_text(&msg_read)["text"], "target context");
+
+    let prompt = child.rpc(
+        7,
+        "prompts/get",
+        json!({
+            "name": "inspect_attachment",
+            "arguments": {"platform": "qq", "account_id": "alpha", "message_id": "m2"}
+        }),
+    );
+    assert!(prompt["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("lmh://message/qq/alpha/m2"));
+
+    let ctx = child.call(
+        8,
+        "get_message_context",
+        json!({
+            "conversation_id": "shared-room",
+            "message_id": "m2",
+            "before": 1,
+            "after": 1
+        }),
+    );
+    assert_eq!(structured(&ctx)["target_index"], 1);
+    assert_eq!(structured(&ctx)["items"].as_array().unwrap().len(), 3);
+    assert_eq!(structured(&ctx)["items"][1]["id"], "m2");
+}
+
+#[test]
+fn live_read_sync_sources_and_snapshot_rejection() {
+    let fixture = LiveFixture::new();
+    let (token, hash) = generate_token().unwrap();
+    let grants = fixture.dir.path().join("sync-grants.json");
+    fs::write(
+        &grants,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "grants": [{
+                "id": "live.sync",
+                "kind": "tool",
+                "permissions": ["conversations.read", "messages.read", "mcp.sync.run"],
+                "token_sha256": hash
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fixture.ingest("alpha", "m1", "b1", false, "hello");
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_local-message-hub-rs"));
+    command
+        .args(["mcp", "--live"])
+        .arg(fixture.archive.path().parent().unwrap())
+        .arg("--grants")
+        .arg(&grants)
+        .args(["--plugin-id", "live.sync"])
+        .env("LMH_PLUGIN_TOKEN", &token);
+    let mut child = Proc::new(command);
+    child.initialize("2025-11-25");
+
+    let tools = child.rpc(2, "tools/list", json!({}));
+    let names: Vec<_> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"sync_sources"), "{names:?}");
+
+    let sync_res = child.call(3, "sync_sources", json!({}));
+    assert_eq!(sync_res["result"]["isError"], false, "{sync_res}");
+    assert_eq!(structured(&sync_res)["totals"]["errors"], 0);
+    assert_eq!(structured(&sync_res)["items"].as_array().unwrap().len(), 3);
+    assert_eq!(structured(&sync_res)["items"][0]["status"], "unconfigured");
+
+    let convs = child.call(
+        4,
+        "list_conversations",
+        json!({"platform": "qq", "account_id": "alpha", "start": "0"}),
+    );
+    assert_eq!(structured(&convs)["total"], 1, "{convs}");
+
+    // Snapshot mode must not expose sync_sources even if grant has mcp.sync.run.
+    let snap_fixture = Fixture::new();
+    let mut snap_cmd = Command::new(env!("CARGO_BIN_EXE_local-message-hub-rs"));
+    snap_cmd
+        .args(["mcp", "--snapshot"])
+        .arg(&snap_fixture.archive)
+        .arg("--grants")
+        .arg(&grants)
+        .args(["--plugin-id", "live.sync"])
+        .env("LMH_PLUGIN_TOKEN", &token);
+    let mut snap_child = Proc::new(snap_cmd);
+    snap_child.initialize("2025-11-25");
+    let denied = snap_child.call(2, "sync_sources", json!({}));
+    assert_eq!(denied["error"]["code"], -32602);
 }

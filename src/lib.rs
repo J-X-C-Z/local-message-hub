@@ -11,6 +11,7 @@ pub mod mcp_http;
 mod mcp_scoped;
 mod mcp_incoming;
 mod mcp_metadata;
+pub mod mcp_sync;
 pub mod plugins;
 pub mod snapshot;
 pub mod store;

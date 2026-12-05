@@ -81,6 +81,16 @@ impl WeComLocalSyncer {
         })
     }
 
+    pub fn reload_state(&mut self) {
+        if self.state_path.exists() {
+            if let Ok(raw) = fs::read_to_string(&self.state_path) {
+                if let Ok(state) = serde_json::from_str(&raw) {
+                    self.state = state;
+                }
+            }
+        }
+    }
+
     pub fn sync_once(&mut self, store: &EventStore) -> Result<WeComSyncStats, String> {
         let raw = fs::read_to_string(&self.config_path)
             .map_err(|e| format!("read wecom config {}: {e}", self.config_path.display()))?;
@@ -269,7 +279,7 @@ pub fn run_background_sync(
     store: EventStore,
     interval: Duration,
 ) {
-    let base = live_dir.parent().unwrap_or(&live_dir);
+    let base = live_dir.parent().unwrap_or(&live_dir).to_path_buf();
     let cache_dir = base.join(".lmh-wecom-cache");
     let state_path = base.join("wecom_sync_cursors.json");
 
@@ -282,17 +292,20 @@ pub fn run_background_sync(
     };
 
     loop {
-        match syncer.sync_once(&store) {
-            Ok(stats) => {
-                if stats.created > 0 || stats.revised > 0 {
-                    eprintln!(
-                        "wecom-local-sync: account={} created={} revised={}",
-                        stats.account_id, stats.created, stats.revised
-                    );
+        if let Ok(_guard) = crate::mcp_sync::acquire_platform_lock(&base, "wecom") {
+            syncer.reload_state();
+            match syncer.sync_once(&store) {
+                Ok(stats) => {
+                    if stats.created > 0 || stats.revised > 0 {
+                        eprintln!(
+                            "wecom-local-sync: account={} created={} revised={}",
+                            stats.account_id, stats.created, stats.revised
+                        );
+                    }
                 }
-            }
-            Err(e) => {
-                eprintln!("wecom-local-sync warning: {e}");
+                Err(e) => {
+                    eprintln!("wecom-local-sync warning: {e}");
+                }
             }
         }
         std::thread::sleep(interval);

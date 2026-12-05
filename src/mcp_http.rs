@@ -180,7 +180,7 @@ async fn handle(State(lane):State<Lane>,request:Request)->Response {
     let result=tokio::task::spawn_blocking(move|| {
         let _slot=slot;
         lane.snapshot.verify().map_err(|_|(-32000,"Snapshot unavailable."))?;
-        let result=mcp_scoped::dispatch(&message.method,message.params.as_ref(),&lane.snapshot,&lane.store,&plugin,&scope);
+        let result=mcp_scoped::dispatch(&message.method,message.params.as_ref(),&|| lane.snapshot.verify().is_ok(),&lane.store,&plugin,&scope);
         lane.snapshot.verify().map_err(|_|(-32000,"Snapshot unavailable."))?;
         result
     }).await;

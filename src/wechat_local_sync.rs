@@ -92,6 +92,16 @@ impl WeChatLocalSyncer {
         })
     }
 
+    pub fn reload_state(&mut self) {
+        if self.state_path.exists() {
+            if let Ok(raw) = fs::read_to_string(&self.state_path) {
+                if let Ok(state) = serde_json::from_str(&raw) {
+                    self.state = state;
+                }
+            }
+        }
+    }
+
     pub fn sync_once(&mut self, store: &EventStore) -> Result<SyncStats, String> {
         let cfg_raw = fs::read_to_string(&self.config_path)
             .map_err(|e| format!("read wechat config {}: {e}", self.config_path.display()))?;
@@ -383,14 +393,9 @@ pub fn run_background_sync(
     store: EventStore,
     interval: Duration,
 ) {
-    let cache_dir = live_dir
-        .parent()
-        .unwrap_or(&live_dir)
-        .join(".lmh-wechat-cache");
-    let state_path = live_dir
-        .parent()
-        .unwrap_or(&live_dir)
-        .join("wechat_sync_cursors.json");
+    let base = live_dir.parent().unwrap_or(&live_dir).to_path_buf();
+    let cache_dir = base.join(".lmh-wechat-cache");
+    let state_path = base.join("wechat_sync_cursors.json");
 
     let mut syncer = match WeChatLocalSyncer::new(config_path, cache_dir, state_path) {
         Ok(s) => s,
@@ -401,21 +406,24 @@ pub fn run_background_sync(
     };
 
     loop {
-        match syncer.sync_once(&store) {
-            Ok(stats) => {
-                if stats.created > 0 || stats.revised > 0 {
-                    eprintln!(
-                        "wechat-local-sync: account={} changed={} created={} revised={} unchanged={}",
-                        stats.account,
-                        stats.sessions_changed,
-                        stats.created,
-                        stats.revised,
-                        stats.unchanged
-                    );
+        if let Ok(_guard) = crate::mcp_sync::acquire_platform_lock(&base, "wechat") {
+            syncer.reload_state();
+            match syncer.sync_once(&store) {
+                Ok(stats) => {
+                    if stats.created > 0 || stats.revised > 0 {
+                        eprintln!(
+                            "wechat-local-sync: account={} changed={} created={} revised={} unchanged={}",
+                            stats.account,
+                            stats.sessions_changed,
+                            stats.created,
+                            stats.revised,
+                            stats.unchanged
+                        );
+                    }
                 }
-            }
-            Err(e) => {
-                eprintln!("wechat-local-sync warning: {e}");
+                Err(e) => {
+                    eprintln!("wechat-local-sync warning: {e}");
+                }
             }
         }
         std::thread::sleep(interval);

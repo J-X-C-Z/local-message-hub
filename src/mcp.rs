@@ -1,9 +1,10 @@
 use crate::{
     events::EventStore,
     mcp_incoming, mcp_metadata, mcp_scoped,
+    mcp_sync::{self, LiveSyncConfig},
     plugins::{AccountScope, Permission, Plugin, PluginKind},
     snapshot::Snapshot,
-    store::{Query, Store, StoreError},
+    store::{ContextQuery, Query, Store, StoreError},
 };
 use serde_json::{Map, Value, json};
 use std::io::{self, BufRead, Write};
@@ -20,6 +21,7 @@ enum Tool {
     Conversations,
     Messages,
     Search,
+    MessageContext,
     Contacts,
 }
 
@@ -64,7 +66,15 @@ const fn field(name: &'static str, required: bool, min: usize, max: usize) -> Fi
     }
 }
 
-const BROWSE_FIELDS: &[Field] = &[PLATFORM, field("query", false, 0, 1000), LIMIT, OFFSET];
+const BROWSE_FIELDS: &[Field] = &[
+    PLATFORM,
+    field("account_id", false, 1, 256),
+    field("query", false, 0, 1000),
+    field("start", false, 0, 128),
+    field("end", false, 0, 128),
+    LIMIT,
+    OFFSET,
+];
 const CONTACT_FIELDS: &[Field] = &[
     PLATFORM,
     field("query", false, 0, 1000),
@@ -100,10 +110,31 @@ const SEARCH_FIELDS: &[Field] = &[
     LIMIT,
     OFFSET,
 ];
+const CONTEXT_FIELDS: &[Field] = &[
+    Field {
+        required: true,
+        rule: Rule::Platform { exact: true },
+        ..PLATFORM
+    },
+    field("account_id", true, 1, 256),
+    field("conversation_id", true, 1, 1024),
+    field("message_id", true, 1, 1024),
+    Field {
+        name: "before",
+        required: false,
+        rule: Rule::Number { min: 0, max: 50 },
+    },
+    Field {
+        name: "after",
+        required: false,
+        rule: Rule::Number { min: 0, max: 50 },
+    },
+];
 const TOOLS: &[Tool] = &[
     Tool::Conversations,
     Tool::Messages,
     Tool::Search,
+    Tool::MessageContext,
     Tool::Contacts,
 ];
 
@@ -113,6 +144,7 @@ impl Tool {
             Self::Conversations => BROWSE_FIELDS,
             Self::Messages => MESSAGE_FIELDS,
             Self::Search => SEARCH_FIELDS,
+            Self::MessageContext => CONTEXT_FIELDS,
             Self::Contacts => CONTACT_FIELDS,
         }
     }
@@ -122,6 +154,7 @@ impl Tool {
             Self::Conversations => "list_conversations",
             Self::Messages => "list_messages",
             Self::Search => "search_messages",
+            Self::MessageContext => "get_message_context",
             Self::Contacts => "list_contacts",
         }
     }
@@ -129,21 +162,24 @@ impl Tool {
     fn permission(self) -> Permission {
         match self {
             Self::Conversations => Permission::Conversations,
-            Self::Messages | Self::Search => Permission::Messages,
+            Self::Messages | Self::Search | Self::MessageContext => Permission::Messages,
             Self::Contacts => Permission::Contacts,
         }
     }
 
     fn description(self) -> &'static str {
         match self {
-            Self::Conversations => "List indexed conversations in the standalone snapshot.",
+            Self::Conversations => "List indexed conversations in the archive.",
             Self::Messages => {
                 "List messages from an exact indexed platform, account and conversation."
             }
             Self::Search => {
                 "Search indexed message text. Optional account and conversation filters require an exact platform."
             }
-            Self::Contacts => "List indexed contacts and groups in the standalone snapshot.",
+            Self::MessageContext => {
+                "Get surrounding messages before and after an exact indexed message in a conversation."
+            }
+            Self::Contacts => "List indexed contacts and groups in the archive.",
         }
     }
 
@@ -189,7 +225,7 @@ impl Tool {
         definition
     }
 
-    fn query(self, mut args: Map<String, Value>, scoped: bool) -> Result<Query, &'static str> {
+    fn validate_args(self, args: &Map<String, Value>, scoped: bool) -> Result<(), &'static str> {
         let fields = self.fields();
         if args
             .keys()
@@ -220,21 +256,31 @@ impl Tool {
                 }
             }
         }
-        if self == Self::Search {
+        if matches!(self, Self::Search | Self::Conversations) {
             let exact_platform = args
                 .get("platform")
                 .and_then(Value::as_str)
                 .is_some_and(|platform| PLATFORMS.contains(&platform));
             if args.contains_key("account_id") && !exact_platform
-                || args.contains_key("conversation_id") && !args.contains_key("account_id")
+                || (self == Self::Search && args.contains_key("conversation_id") && !args.contains_key("account_id"))
             {
                 return Err("Search filters require an exact platform and account scope.");
             }
         }
+        Ok(())
+    }
+
+    fn query(self, mut args: Map<String, Value>, scoped: bool) -> Result<Query, &'static str> {
+        self.validate_args(&args, scoped)?;
         if let Some(term) = args.remove("query") {
             args.insert("q".to_owned(), term);
         }
         args.entry("limit").or_insert(json!(50));
+        serde_json::from_value(Value::Object(args)).map_err(|_| "Invalid tool arguments.")
+    }
+
+    fn context_query(self, args: Map<String, Value>, scoped: bool) -> Result<ContextQuery, &'static str> {
+        self.validate_args(&args, scoped)?;
         serde_json::from_value(Value::Object(args)).map_err(|_| "Invalid tool arguments.")
     }
 
@@ -244,6 +290,7 @@ impl Tool {
             Self::Messages => store.messages(query),
             Self::Search => store.search(query),
             Self::Contacts => store.contacts(query),
+            Self::MessageContext => Err(StoreError::BadQuery("invalid tool dispatch")),
         }
     }
 }
@@ -375,8 +422,8 @@ fn valid_id(id: &Value) -> bool {
 enum Archive {
     Snapshot(Snapshot, Store),
     Live(EventStore),
-    /// Read tools over the live archive, so results are never older than the last sync.
-    LiveRead(EventStore, Store),
+    /// Read tools and active sync over the live archive, so results are never older than the last sync.
+    LiveRead(EventStore, Store, LiveSyncConfig),
 }
 
 /// Run detached snapshot MCP on pipes. CLI authenticates the supplied plugin.
@@ -397,9 +444,21 @@ pub fn serve_live(input: impl BufRead, output: impl Write, events: EventStore, p
     serve_archive(input,output,Archive::Live(events),plugin)
 }
 
-/// Run the four read-only message tools against a native-live archive on pipes.
+/// Run message tools against a native-live archive on pipes.
 pub fn serve_live_read(input: impl BufRead, output: impl Write, events: EventStore, store: Store, plugin: Plugin) -> io::Result<()> {
-    serve_archive(input,output,Archive::LiveRead(events,store),plugin)
+    serve_live_read_with_sync(input, output, events, store, plugin, LiveSyncConfig::default())
+}
+
+/// Run message tools and optional active local source sync against a native-live archive on pipes.
+pub fn serve_live_read_with_sync(
+    input: impl BufRead,
+    output: impl Write,
+    events: EventStore,
+    store: Store,
+    plugin: Plugin,
+    sync_config: LiveSyncConfig,
+) -> io::Result<()> {
+    serve_archive(input, output, Archive::LiveRead(events, store, sync_config), plugin)
 }
 
 fn serve_archive(
@@ -416,8 +475,9 @@ fn serve_archive(
         Archive::Live(_) => scope.is_some() && live_tool && plugin.permissions.len() == 1,
         Archive::Snapshot(..) | Archive::LiveRead(..) => !live_tool && (plugin.kind == PluginKind::Tool || scope.is_some()),
     };
-    // Resources, prompts and the source-status tool are projections of a detached snapshot.
-    let snapshot_only = matches!(archive, Archive::Snapshot(..));
+    // Resources, prompts and the source-status tool are projections available on both Snapshot and LiveRead.
+    let supports_scoped_projection = matches!(archive, Archive::Snapshot(..) | Archive::LiveRead(..));
+    let is_live_read = matches!(archive, Archive::LiveRead(..));
     if !available {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied,"MCP grant does not authorize this archive mode"));
     }
@@ -488,7 +548,7 @@ fn serve_archive(
                     session = Session::Initializing;
                     structured = matches!(protocol, DEFAULT_PROTOCOL | "2025-06-18");
                     let mut capabilities = json!({"tools":{"listChanged":false}});
-                    if scope.is_some() && !live_tool && snapshot_only {
+                    if scope.is_some() && !live_tool && supports_scoped_projection {
                         capabilities["resources"] = json!({"listChanged":false,"subscribe":false});
                         if plugin.permissions.contains(&Permission::McpPrompts) {
                             capabilities["prompts"] = json!({"listChanged":false});
@@ -532,23 +592,34 @@ fn serve_archive(
                     .filter(|tool| plugin.permissions.contains(&tool.permission()))
                     .map(|tool| tool.definition(structured,scope))
                     .collect();
-                if let Some(scope) = scope.filter(|_| snapshot_only && plugin.permissions.contains(&Permission::McpSources)) {
+                if let Some(scope) = scope.filter(|_| supports_scoped_projection && plugin.permissions.contains(&Permission::McpSources)) {
                     tools.push(mcp_scoped::status_tool(scope,structured));
+                }
+                if is_live_read && plugin.permissions.contains(&Permission::McpSync) {
+                    tools.push(mcp_sync::definition(structured, scope));
                 }
                 result(id, json!({"tools":tools}))
             }
             "tools/list" | "ping" => error(id, -32602, "Invalid params."),
             "tools/call" => match &archive {
-                Archive::Snapshot(snapshot,store) => call(id, params, Some(snapshot), &|| snapshot.verify().is_ok(), store, &plugin, scope, structured),
-                Archive::LiveRead(events,store) => call(id, params, None, &|| events.verify().is_ok(), store, &plugin, scope, structured),
+                Archive::Snapshot(snapshot,store) => call(id, params, false, None, &|| snapshot.verify().is_ok(), store, &plugin, scope, structured),
+                Archive::LiveRead(events,store,sync_config) => call(id, params, true, Some((events, sync_config)), &|| events.verify().is_ok(), store, &plugin, scope, structured),
                 Archive::Live(events) => call_live(id,params,events,&plugin,scope.unwrap(),structured),
             },
             "resources/list" | "resources/templates/list" | "resources/read" | "prompts/list" | "prompts/get"
-                if scope.is_some() && !live_tool && snapshot_only => {
-                let Archive::Snapshot(snapshot,store) = &archive else { unreachable!() };
-                match mcp_scoped::dispatch(method,params,snapshot,store,&plugin,scope.unwrap()) {
-                    Ok(value) => result(id,value),
-                    Err((code,message)) => error(id,code,message),
+                if scope.is_some() && !live_tool && supports_scoped_projection => {
+                let dispatched = match &archive {
+                    Archive::Snapshot(snapshot, store) => {
+                        mcp_scoped::dispatch(method, params, &|| snapshot.verify().is_ok(), store, &plugin, scope.unwrap())
+                    }
+                    Archive::LiveRead(events, store, _) => {
+                        mcp_scoped::dispatch(method, params, &|| events.verify().is_ok(), store, &plugin, scope.unwrap())
+                    }
+                    Archive::Live(_) => unreachable!(),
+                };
+                match dispatched {
+                    Ok(value) => result(id, value),
+                    Err((code, message)) => error(id, code, message),
                 }
             }
             _ => error(id, -32601, "Method not found."),
@@ -584,7 +655,8 @@ fn call_live(id: Value, params: Option<&Value>, events: &EventStore,
 fn call(
     id: Value,
     params: Option<&Value>,
-    snapshot: Option<&Snapshot>,
+    is_live: bool,
+    live_sync: Option<(&EventStore, &LiveSyncConfig)>,
     verify: &dyn Fn() -> bool,
     store: &Store,
     plugin: &Plugin,
@@ -610,13 +682,22 @@ fn call(
         return error(id, -32602, "Invalid tool call metadata.");
     }
     if name == mcp_scoped::STATUS {
-        let (Some(snapshot), Some(scope)) = (snapshot, scope.filter(|_| plugin.permissions.contains(&Permission::McpSources))) else {
+        let Some(scope) = scope.filter(|_| plugin.permissions.contains(&Permission::McpSources)) else {
             return error(id,-32602,"Unknown or ungranted tool.");
         };
         if !mcp_scoped::status_args(&args,scope) { return tool_error(id,"Invalid or ungranted account scope."); }
-        return match mcp_scoped::status(snapshot,store,scope) {
+        return match mcp_scoped::status(verify,store,scope,is_live) {
             Some(value) => tool_result(id,value,structured),
             None => tool_error(id,"Local query failed."),
+        };
+    }
+    if name == mcp_sync::SYNC_TOOL {
+        let Some((events, sync_config)) = live_sync.filter(|_| plugin.permissions.contains(&Permission::McpSync)) else {
+            return error(id, -32602, "Unknown or ungranted tool.");
+        };
+        return match mcp_sync::call(&args, events, sync_config, scope) {
+            Ok(value) => tool_result(id, value, structured),
+            Err(message) => tool_error(id, message),
         };
     }
     let Some(tool) = TOOLS.iter().copied()
@@ -624,7 +705,7 @@ fn call(
         return error(id, -32602, "Unknown or ungranted tool.");
     };
     if let Some(scope) = scope {
-        if !matches!(tool,Tool::Messages|Tool::Search)
+        if !matches!(tool, Tool::Messages | Tool::Search | Tool::MessageContext)
             || args.get("platform").is_some_and(|v| v.as_str() != Some(&scope.platform))
             || args.get("account_id").is_some_and(|v| v.as_str() != Some(&scope.account_id))
         {
@@ -632,6 +713,34 @@ fn call(
         }
         args.insert("platform".into(),json!(scope.platform));
         args.insert("account_id".into(),json!(scope.account_id));
+    }
+    if tool == Tool::MessageContext {
+        let ctx = match tool.context_query(args, scope.is_some()) {
+            Ok(q) => q,
+            Err(message) => return tool_error(id, message),
+        };
+        if !verify() {
+            return tool_error(id, "Archive is no longer available.");
+        }
+        let mut value = match store.message_context(&ctx) {
+            Ok(Some(value)) => value,
+            Ok(None) => return tool_error(id, "Message not found in conversation."),
+            Err(StoreError::BadQuery(message)) => return tool_error(id, message),
+            Err(StoreError::TooLarge) => {
+                return tool_error(
+                    id,
+                    "Result exceeds the response budget; use a smaller page.",
+                );
+            }
+            Err(_) => return tool_error(id, "Local query failed."),
+        };
+        if !verify() {
+            return tool_error(id, "Archive is no longer available.");
+        }
+        if let Some(scope) = scope {
+            mcp_scoped::redact_page(&mut value, scope);
+        }
+        return tool_result(id, value, structured);
     }
     let mut q = match tool.query(args,scope.is_some()) {
         Ok(q) => q,
