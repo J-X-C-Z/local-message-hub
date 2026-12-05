@@ -93,6 +93,7 @@ pub struct Query {
     pub platform: String,
     pub account_id: String,
     pub conversation_id: String,
+    pub conversation_ids: Vec<String>,
     pub q: String,
     #[serde(rename = "type")]
     pub kind_type: String,
@@ -182,6 +183,8 @@ impl Query {
         if self.q.len() > 4096
             || self.account_id.len() > 1024
             || self.conversation_id.len() > 1024
+            || self.conversation_ids.len() > 100
+            || self.conversation_ids.iter().any(|id| id.is_empty() || id.len() > 1024)
             || self.kind.len() > 128
             || self.kind_type.len() > 128
             || self.start.len() > 128
@@ -220,6 +223,9 @@ impl Query {
             ];
             if !self.account_id.is_empty() || !self.conversation_id.is_empty() {
                 fields.extend([&*self.account_id, &self.conversation_id]);
+            }
+            for id in &self.conversation_ids {
+                fields.push(id);
             }
             fields
         };
@@ -995,6 +1001,13 @@ fn message_scope(q:&Query,scoped:bool)->Conditions {
         conditions.scope("m.platform",q.platform());
         if !q.account_id.is_empty(){conditions.push("m.account_id = ?",q.account_id.clone());}
         if !q.conversation_id.is_empty(){conditions.push("m.conversation_id = ?",q.conversation_id.clone());}
+        if !q.conversation_ids.is_empty() {
+            let placeholders = vec!["?"; q.conversation_ids.len()].join(",");
+            conditions.clauses.push(format!("m.conversation_id IN ({placeholders})"));
+            for id in &q.conversation_ids {
+                conditions.values.push(Sql::Text(id.clone()));
+            }
+        }
     }
     conditions
 }

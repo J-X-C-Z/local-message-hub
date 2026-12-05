@@ -157,6 +157,15 @@ pub struct NormalizedMessage {
     pub text: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MessageMeta {
+    pub msg_type: Option<String>,
+    pub media_url: Option<String>,
+    pub file_name: Option<String>,
+    pub raw_type: Option<String>,
+    pub extra: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct IngestRequest {
@@ -746,6 +755,30 @@ impl EventStore {
         self.ingest_with_policy(producer, request, false, false, None, None)
     }
 
+    pub fn ingest_with_meta(
+        &self,
+        producer: &str,
+        request: IngestRequest,
+        meta: &[MessageMeta],
+    ) -> Result<IngestReceipt> {
+        if producer.starts_with('@') {
+            return Err(EventError::BadRequest("reserved producer ID"));
+        }
+        if meta.len() != request.messages.len() {
+            return Err(EventError::BadRequest("metadata length mismatch"));
+        }
+        self.ingest_with_policy_inner(
+            producer,
+            request,
+            false,
+            false,
+            None,
+            None,
+            ingest_digest,
+            Some(meta),
+        )
+    }
+
     /// Isolate the normalized message owner and receipt identities from the
     /// public producer ID and from other scopes given the same grant ID later.
     pub(crate) fn ingest_scoped(&self, plugin_id: &str, scope: &AccountScope,
@@ -915,6 +948,14 @@ impl EventStore {
         guarded: bool, scope: Option<&AccountScope>, progress: Option<Progress<'_>>,
         encode_digest: fn(&IngestRequest, Option<&source_progress::Advance>) -> Result<[u8;32]>)
         -> Result<IngestReceipt> {
+        self.ingest_with_policy_inner(producer, request, offline, guarded, scope, progress, encode_digest, None)
+    }
+
+    fn ingest_with_policy_inner(&self, producer: &str, request: IngestRequest, offline: bool,
+        guarded: bool, scope: Option<&AccountScope>, progress: Option<Progress<'_>>,
+        encode_digest: fn(&IngestRequest, Option<&source_progress::Advance>) -> Result<[u8;32]>,
+        meta: Option<&[MessageMeta]>)
+        -> Result<IngestReceipt> {
         let advance = match progress { Some(Progress::Source(advance))=>Some(advance),_=>None };
         if let Some(advance) = advance { advance.validate()?; }
         if guarded != self.guard.is_some() || (guarded && !offline) { return Err(EventError::ProfileLocked); }
@@ -987,8 +1028,9 @@ impl EventStore {
         // Per-transaction reuse only on the repeated ordinary producer path.
         // The writer is newly opened for this batch; no statement is reusable across requests.
         let reuse = !offline && !guarded && request.messages.len() >= 32;
-        for message in &request.messages {
-            let event = upsert(&tx, producer, message, offline,projection,reuse)?;
+        for (idx, message) in request.messages.iter().enumerate() {
+            let msg_meta = meta.and_then(|slice| slice.get(idx));
+            let event = upsert(&tx, producer, message, offline, projection, reuse, msg_meta)?;
             #[cfg(target_os="linux")]
             if let Some(Progress::WechatClaim(claim))=progress {
                 claim.record_reply(&tx,message,event==Some(EventKind::Created))?;
@@ -1314,25 +1356,46 @@ fn write_repeated(
 }
 
 fn upsert(tx: &Connection, producer: &str, m: &NormalizedMessage, append_only: bool,
-    projection:FitProjection, reuse:bool) -> Result<Option<EventKind>> {
+    projection:FitProjection, reuse:bool, meta: Option<&MessageMeta>) -> Result<Option<EventKind>> {
     match message_fit(tx,producer,m,projection)? {
         MessageFit::Identical=>Ok(None),
         MessageFit::Conflict=>Err(EventError::Conflict),
         MessageFit::WouldRevise if append_only=>Err(EventError::Conflict),
         MessageFit::WouldRevise=>{
-            write_repeated(tx, reuse,
-                "UPDATE messages SET sender_id=?,sender_name=?,timestamp=?,text=?
-                 WHERE platform=? AND account_id=? AND id=?",
-                params![
-                    m.sender_id,
-                    m.sender_name,
-                    m.timestamp,
-                    m.text,
-                    m.platform,
-                    m.account_id,
-                    m.message_id
-                ],
-            )?;
+            if let Some(meta) = meta {
+                write_repeated(tx, reuse,
+                    "UPDATE messages SET sender_id=?,sender_name=?,timestamp=?,text=?,type=?,media_url=?,file_name=?,raw_type=?,extra=?
+                     WHERE platform=? AND account_id=? AND id=?",
+                    params![
+                        m.sender_id,
+                        m.sender_name,
+                        m.timestamp,
+                        m.text,
+                        meta.msg_type.as_deref().unwrap_or("text"),
+                        meta.media_url,
+                        meta.file_name,
+                        meta.raw_type,
+                        meta.extra,
+                        m.platform,
+                        m.account_id,
+                        m.message_id
+                    ],
+                )?;
+            } else {
+                write_repeated(tx, reuse,
+                    "UPDATE messages SET sender_id=?,sender_name=?,timestamp=?,text=?
+                     WHERE platform=? AND account_id=? AND id=?",
+                    params![
+                        m.sender_id,
+                        m.sender_name,
+                        m.timestamp,
+                        m.text,
+                        m.platform,
+                        m.account_id,
+                        m.message_id
+                    ],
+                )?;
+            }
             write_repeated(tx, reuse,
                 "UPDATE native_owners SET title=? WHERE platform=? AND account_id=? AND message_id=?",
                 params![m.title, m.platform, m.account_id, m.message_id],
@@ -1340,10 +1403,15 @@ fn upsert(tx: &Connection, producer: &str, m: &NormalizedMessage, append_only: b
             Ok(Some(EventKind::Revised))
         }
         MessageFit::New=>{
+            let msg_type = meta.and_then(|x| x.msg_type.as_deref()).unwrap_or("text");
+            let media_url = meta.and_then(|x| x.media_url.as_deref());
+            let file_name = meta.and_then(|x| x.file_name.as_deref());
+            let raw_type = meta.and_then(|x| x.raw_type.as_deref());
+            let extra = meta.and_then(|x| x.extra.as_deref());
             write_repeated(tx, reuse,
-                "INSERT INTO messages(platform,account_id,id,conversation_id,sender_id,sender_name,timestamp,type,text,is_self)
-                 VALUES (?,?,?,?,?,?,?,'text',?,?)",
-                params![m.platform,m.account_id,m.message_id,m.conversation_id,m.sender_id,m.sender_name,m.timestamp,m.text,m.is_self],
+                "INSERT INTO messages(platform,account_id,id,conversation_id,sender_id,sender_name,timestamp,type,text,is_self,media_url,file_name,raw_type,extra)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![m.platform,m.account_id,m.message_id,m.conversation_id,m.sender_id,m.sender_name,m.timestamp,msg_type,m.text,m.is_self,media_url,file_name,raw_type,extra],
             )?;
             write_repeated(tx, reuse,
                 "INSERT INTO native_owners(platform,account_id,message_id,producer,title) VALUES (?,?,?,?,?)",

@@ -2,7 +2,7 @@
 //! Reads `wecom.json` (`database_root`, `user_slot_id`, `key_hex`), decrypts `message.db`, `user.db`,
 //! and `session.db` (ct1 AES-128-CBC or ct2 SM4-CBC + WAL merge), and ingests into `EventStore`.
 
-use crate::events::{EventStore, IngestRequest, NormalizedMessage};
+use crate::events::{EventStore, IngestRequest, MessageMeta, NormalizedMessage};
 use crate::local_crypto::{aes_cbc_decrypt, md5_bytes, parse_pb_fields, sm4_cbc_decrypt, PbValue};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -168,29 +168,32 @@ impl WeComLocalSyncer {
         }
 
         let mut normalized = Vec::with_capacity(rows.len());
+        let mut metas = Vec::with_capacity(rows.len());
         let mut last_st = self.state.last_send_time;
         let mut last_mid = self.state.last_message_id;
 
         for (mid, sender, conv, ctype, st, content) in &rows {
             let title = resolve_conv_name(conv, &convs, &names, &cfg.user_slot_id);
-            let sender_name = if sender.is_empty() {
+            let sender_trimmed = sender.trim();
+            let sender_name = if sender_trimmed.is_empty() {
                 None
             } else {
-                Some(names.get(sender).cloned().unwrap_or_else(|| sender.clone()))
+                Some(names.get(sender_trimmed).cloned().unwrap_or_else(|| sender_trimmed.to_string()))
             };
-            let text = decode_wecom_content(content, *ctype);
+            let (text, meta) = decode_wecom_message(content, *ctype);
             normalized.push(NormalizedMessage {
                 platform: "wecom".to_string(),
                 account_id: cfg.user_slot_id.clone(),
                 conversation_id: conv.clone(),
                 message_id: format!("wecom:{}:{}", conv, mid),
                 title: Some(title),
-                sender_id: if sender.is_empty() { None } else { Some(sender.clone()) },
+                sender_id: if sender_trimmed.is_empty() { None } else { Some(sender_trimmed.to_string()) },
                 sender_name,
                 timestamp: *st,
-                is_self: sender == &cfg.user_slot_id,
+                is_self: !sender_trimmed.is_empty() && sender_trimmed == cfg.user_slot_id.trim(),
                 text: Some(text),
             });
+            metas.push(meta);
             last_st = *st;
             last_mid = *mid;
         }
@@ -199,7 +202,10 @@ impl WeComLocalSyncer {
         let mut total_revised = 0usize;
         let mut total_unchanged = 0usize;
 
-        for chunk in normalized.chunks(MAX_BATCH_MESSAGES) {
+        for (chunk, meta_chunk) in normalized
+            .chunks(MAX_BATCH_MESSAGES)
+            .zip(metas.chunks(MAX_BATCH_MESSAGES))
+        {
             let idem = sha256_hex(&format!(
                 "wecom-live:{}:{}:{}:{}",
                 cfg.user_slot_id,
@@ -208,12 +214,13 @@ impl WeComLocalSyncer {
                 chunk.len()
             ));
             let receipt = store
-                .ingest(
+                .ingest_with_meta(
                     PRODUCER_ID,
                     IngestRequest {
                         idempotency_key: idem,
                         messages: chunk.to_vec(),
                     },
+                    meta_chunk,
                 )
                 .map_err(|e| format!("wecom ingest failed: {e}"))?;
             total_created += receipt.created;
@@ -484,44 +491,140 @@ fn decrypt_wecom_db(src: &Path, wal: Option<&Path>, dst: &Path, key16: &[u8; 16]
     Ok(())
 }
 
-fn decode_wecom_content(raw: &[u8], ctype: i64) -> String {
-    let placeholder = match ctype {
-        2 => "[图片]",
-        4 => "[文件]",
-        6 => "[位置]",
-        13 => "[链接]",
-        14 => "[小程序]",
-        15 => "[图文]",
-        23 => "[语音]",
-        36 => "[视频]",
-        38 => "[登录通知]",
-        1001 => "[会话名]",
-        1002 | 1011 => "[系统提示]",
-        1022 => "[群公告]",
-        1052 => "[置顶]",
-        1055 => "[取消置顶]",
-        2101 => "[公告]",
-        _ => "",
+fn wecom_type_name(ctype: i64) -> &'static str {
+    match ctype {
+        2 => "image",
+        4 => "file",
+        6 => "location",
+        13 | 14 | 15 => "link",
+        23 => "voice",
+        36 => "video",
+        38 | 1001 | 1002 | 1011 | 1022 | 1052 | 1055 | 2101 => "system",
+        _ => "text",
+    }
+}
+
+fn decode_wecom_message(raw: &[u8], ctype: i64) -> (String, MessageMeta) {
+    let mut meta = MessageMeta {
+        msg_type: Some(wecom_type_name(ctype).to_string()),
+        raw_type: Some(ctype.to_string()),
+        ..Default::default()
     };
-    if !placeholder.is_empty() {
-        return placeholder.to_string();
-    }
+
+    let mut texts = Vec::new();
     if let Ok(fields) = parse_pb_fields(raw) {
-        let mut texts = Vec::new();
         collect_pb_texts(&fields, &mut texts, 0);
-        let joined = texts.join(" ").trim().to_string();
-        if !joined.is_empty() {
-            return joined;
+    }
+    if texts.is_empty() {
+        if let Ok(s) = std::str::from_utf8(raw) {
+            let cleaned: String = s
+                .chars()
+                .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+                .collect();
+            let t = cleaned.trim();
+            if !t.is_empty() {
+                texts.push(t.to_string());
+            }
         }
     }
-    if let Ok(s) = std::str::from_utf8(raw) {
-        let cleaned: String = s.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')).collect();
-        let t = cleaned.trim();
-        if !t.is_empty() {
-            return t.to_string();
+
+    let url = texts
+        .iter()
+        .find(|t| t.starts_with("http://") || t.starts_with("https://"))
+        .cloned();
+    let non_url: Vec<String> = texts
+        .iter()
+        .filter(|t| !t.starts_with("http://") && !t.starts_with("https://"))
+        .cloned()
+        .collect();
+
+    match ctype {
+        2 => {
+            meta.media_url = url.clone();
+            if let Some(name) = non_url.first().cloned() {
+                meta.file_name = Some(name.clone());
+                let mut extra = serde_json::Map::new();
+                extra.insert("file_name".into(), serde_json::json!(name));
+                if let Some(u) = url {
+                    extra.insert("url".into(), serde_json::json!(u));
+                }
+                meta.extra = Some(serde_json::Value::Object(extra).to_string());
+                return (format!("[图片: {name}]"), meta);
+            }
+            if let Some(u) = url {
+                meta.extra = Some(serde_json::json!({"url": u}).to_string());
+            }
+            ("[图片]".to_string(), meta)
+        }
+        4 => {
+            meta.media_url = url.clone();
+            if let Some(name) = non_url.first().cloned() {
+                meta.file_name = Some(name.clone());
+                let mut extra = serde_json::Map::new();
+                extra.insert("file_name".into(), serde_json::json!(name));
+                if let Some(u) = url {
+                    extra.insert("url".into(), serde_json::json!(u));
+                }
+                meta.extra = Some(serde_json::Value::Object(extra).to_string());
+                return (format!("[文件: {name}]"), meta);
+            }
+            ("[文件]".to_string(), meta)
+        }
+        13 | 14 | 15 => {
+            meta.media_url = url.clone();
+            let title = non_url.first().cloned();
+            let desc = non_url.get(1).cloned();
+            let mut card = serde_json::Map::new();
+            if let Some(t) = &title {
+                card.insert("title".into(), serde_json::json!(t));
+            }
+            if let Some(d) = &desc {
+                card.insert("description".into(), serde_json::json!(d));
+            }
+            if let Some(u) = &url {
+                card.insert("url".into(), serde_json::json!(u));
+            }
+            if !card.is_empty() {
+                meta.extra = Some(serde_json::json!({"card": card}).to_string());
+            }
+            let prefix = match ctype {
+                14 => "小程序",
+                15 => "图文",
+                _ => "链接",
+            };
+            let display = match (title, desc) {
+                (Some(t), Some(d)) if d != t => format!("[{prefix}: {t}] {d}"),
+                (Some(t), _) => format!("[{prefix}: {t}]"),
+                (None, Some(d)) => format!("[{prefix}] {d}"),
+                (None, None) => format!("[{prefix}]"),
+            };
+            (display, meta)
+        }
+        _ => {
+            let joined = texts.join(" ").trim().to_string();
+            if !joined.is_empty() {
+                return (joined, meta);
+            }
+            let placeholder = match ctype {
+                6 => "[位置]",
+                23 => "[语音]",
+                36 => "[视频]",
+                38 => "[登录通知]",
+                1001 => "[会话名]",
+                1002 | 1011 => "[系统提示]",
+                1022 => "[群公告]",
+                1052 => "[置顶]",
+                1055 => "[取消置顶]",
+                2101 => "[公告]",
+                _ => "",
+            };
+            if !placeholder.is_empty() {
+                (placeholder.to_string(), meta)
+            } else {
+                (format!("[type{ctype}]"), meta)
+            }
         }
     }
-    format!("[type{ctype}]")
 }
 
 fn collect_pb_texts(fields: &[crate::local_crypto::PbField<'_>], out: &mut Vec<String>, depth: usize) {
@@ -644,4 +747,52 @@ fn sha256_hex(input: &str) -> String {
     let mut h = Sha256::new();
     h.update(input.as_bytes());
     hex::encode(h.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pb_str_field(field: u32, s: &str, out: &mut Vec<u8>) {
+        let mut key = ((field as u64) << 3) | 2;
+        loop {
+            let b = (key & 0x7f) as u8;
+            key >>= 7;
+            if key == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+        let mut len = s.len() as u64;
+        loop {
+            let b = (len & 0x7f) as u8;
+            len >>= 7;
+            if len == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    #[test]
+    fn wecom_decode_extracts_file_image_and_link_cards() {
+        let mut file_pb = Vec::new();
+        pb_str_field(1, "report.xlsx", &mut file_pb);
+        let (ftxt, fmeta) = decode_wecom_message(&file_pb, 4);
+        assert_eq!(ftxt, "[文件: report.xlsx]");
+        assert_eq!(fmeta.msg_type.as_deref(), Some("file"));
+        assert_eq!(fmeta.file_name.as_deref(), Some("report.xlsx"));
+
+        let mut link_pb = Vec::new();
+        pb_str_field(1, "教务处通知", &mut link_pb);
+        pb_str_field(2, "期末考试安排", &mut link_pb);
+        pb_str_field(3, "https://example.com/exam", &mut link_pb);
+        let (ltxt, lmeta) = decode_wecom_message(&link_pb, 13);
+        assert!(ltxt.contains("教务处通知") && ltxt.contains("期末考试安排"));
+        assert_eq!(lmeta.msg_type.as_deref(), Some("link"));
+        assert_eq!(lmeta.media_url.as_deref(), Some("https://example.com/exam"));
+    }
 }

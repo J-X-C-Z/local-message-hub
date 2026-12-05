@@ -20,6 +20,7 @@ const PLATFORMS: &[&str] = &["wechat", "wecom", "qq", "telegram", "email"];
 enum Tool {
     Conversations,
     Messages,
+    RecentMessages,
     Search,
     MessageContext,
     Contacts,
@@ -30,6 +31,7 @@ enum Rule {
     Platform { exact: bool },
     Text { min: usize, max: usize },
     Number { min: i64, max: i64 },
+    StringList { max_items: usize, min: usize, max: usize },
 }
 
 #[derive(Clone, Copy)]
@@ -48,6 +50,11 @@ const LIMIT: Field = Field {
     name: "limit",
     required: false,
     rule: Rule::Number { min: 1, max: 100 },
+};
+const BATCH_LIMIT: Field = Field {
+    name: "limit",
+    required: false,
+    rule: Rule::Number { min: 1, max: 200 },
 };
 const OFFSET: Field = Field {
     name: "offset",
@@ -72,7 +79,7 @@ const BROWSE_FIELDS: &[Field] = &[
     field("query", false, 0, 1000),
     field("start", false, 0, 128),
     field("end", false, 0, 128),
-    LIMIT,
+    BATCH_LIMIT,
     OFFSET,
 ];
 const CONTACT_FIELDS: &[Field] = &[
@@ -110,6 +117,27 @@ const SEARCH_FIELDS: &[Field] = &[
     LIMIT,
     OFFSET,
 ];
+const RECENT_MESSAGE_FIELDS: &[Field] = &[
+    PLATFORM,
+    field("account_id", false, 1, 256),
+    field("conversation_id", false, 1, 1024),
+    Field {
+        name: "conversation_ids",
+        required: false,
+        rule: Rule::StringList {
+            max_items: 100,
+            min: 1,
+            max: 1024,
+        },
+    },
+    field("query", false, 0, 2000),
+    field("type", false, 0, 128),
+    field("start", false, 0, 128),
+    field("end", false, 0, 128),
+    field("cursor", false, 0, 128),
+    BATCH_LIMIT,
+    OFFSET,
+];
 const CONTEXT_FIELDS: &[Field] = &[
     Field {
         required: true,
@@ -133,6 +161,7 @@ const CONTEXT_FIELDS: &[Field] = &[
 const TOOLS: &[Tool] = &[
     Tool::Conversations,
     Tool::Messages,
+    Tool::RecentMessages,
     Tool::Search,
     Tool::MessageContext,
     Tool::Contacts,
@@ -143,6 +172,7 @@ impl Tool {
         match self {
             Self::Conversations => BROWSE_FIELDS,
             Self::Messages => MESSAGE_FIELDS,
+            Self::RecentMessages => RECENT_MESSAGE_FIELDS,
             Self::Search => SEARCH_FIELDS,
             Self::MessageContext => CONTEXT_FIELDS,
             Self::Contacts => CONTACT_FIELDS,
@@ -153,6 +183,7 @@ impl Tool {
         match self {
             Self::Conversations => "list_conversations",
             Self::Messages => "list_messages",
+            Self::RecentMessages => "list_recent_messages",
             Self::Search => "search_messages",
             Self::MessageContext => "get_message_context",
             Self::Contacts => "list_contacts",
@@ -162,7 +193,9 @@ impl Tool {
     fn permission(self) -> Permission {
         match self {
             Self::Conversations => Permission::Conversations,
-            Self::Messages | Self::Search | Self::MessageContext => Permission::Messages,
+            Self::Messages | Self::RecentMessages | Self::Search | Self::MessageContext => {
+                Permission::Messages
+            }
             Self::Contacts => Permission::Contacts,
         }
     }
@@ -172,6 +205,9 @@ impl Tool {
             Self::Conversations => "List indexed conversations in the archive.",
             Self::Messages => {
                 "List messages from an exact indexed platform, account and conversation."
+            }
+            Self::RecentMessages => {
+                "Batch-scan recent messages across all or selected conversations with optional time window and cursor pagination."
             }
             Self::Search => {
                 "Search indexed message text. Optional account and conversation filters require an exact platform."
@@ -201,6 +237,13 @@ impl Tool {
                         platforms.insert(0, "all");
                     }
                     json!({"type":"string","enum":platforms})
+                }
+                Rule::StringList { max_items, min, max } => {
+                    json!({
+                        "type": "array",
+                        "maxItems": max_items,
+                        "items": { "type": "string", "minLength": min, "maxLength": max }
+                    })
                 }
             };
             let schema = match (scope,field.name) {
@@ -249,6 +292,14 @@ impl Tool {
                         Rule::Platform { exact } => value
                             .as_str()
                             .is_some_and(|v| PLATFORMS.contains(&v) || (!exact && v == "all")),
+                        Rule::StringList { max_items, min, max } => value.as_array().is_some_and(|items| {
+                            items.len() <= max_items
+                                && items.iter().all(|item| {
+                                    item.as_str().is_some_and(|v| {
+                                        v.len() <= max && v.len() >= min && (min == 0 || !v.trim().is_empty())
+                                    })
+                                })
+                        }),
                     };
                     if !valid {
                         return Err("Invalid tool argument type, length or range.");
@@ -256,13 +307,15 @@ impl Tool {
                 }
             }
         }
-        if matches!(self, Self::Search | Self::Conversations) {
+        if matches!(self, Self::Search | Self::Conversations | Self::RecentMessages) {
             let exact_platform = args
                 .get("platform")
                 .and_then(Value::as_str)
                 .is_some_and(|platform| PLATFORMS.contains(&platform));
             if args.contains_key("account_id") && !exact_platform
-                || (self == Self::Search && args.contains_key("conversation_id") && !args.contains_key("account_id"))
+                || (matches!(self, Self::Search | Self::RecentMessages)
+                    && (args.contains_key("conversation_id") || args.contains_key("conversation_ids"))
+                    && !args.contains_key("account_id"))
             {
                 return Err("Search filters require an exact platform and account scope.");
             }
@@ -288,7 +341,7 @@ impl Tool {
         match self {
             Self::Conversations => store.conversations(query),
             Self::Messages => store.messages(query),
-            Self::Search => store.search(query),
+            Self::RecentMessages | Self::Search => store.search(query),
             Self::Contacts => store.contacts(query),
             Self::MessageContext => Err(StoreError::BadQuery("invalid tool dispatch")),
         }
@@ -705,7 +758,7 @@ fn call(
         return error(id, -32602, "Unknown or ungranted tool.");
     };
     if let Some(scope) = scope {
-        if !matches!(tool, Tool::Messages | Tool::Search | Tool::MessageContext)
+        if !matches!(tool, Tool::Messages | Tool::RecentMessages | Tool::Search | Tool::MessageContext)
             || args.get("platform").is_some_and(|v| v.as_str() != Some(&scope.platform))
             || args.get("account_id").is_some_and(|v| v.as_str() != Some(&scope.account_id))
         {

@@ -174,7 +174,7 @@ fn native_stdio_negotiates_scopes_and_rejects_cross_scope_cursor() {
         .collect();
     assert_eq!(
         names,
-        ["list_conversations", "list_messages", "search_messages", "get_message_context"]
+        ["list_conversations", "list_messages", "list_recent_messages", "search_messages", "get_message_context"]
     );
     assert_eq!(
         child.call(4, "list_contacts", json!({}))["error"]["code"],
@@ -434,7 +434,7 @@ fn scoped_stdio_discovers_and_reads_only_exact_account_under_all_supported_revis
         let manifest=p.rpc(2,"tools/list",json!({}));
         let names:Vec<_>=manifest["result"]["tools"].as_array().unwrap().iter()
             .map(|tool| tool["name"].as_str().unwrap()).collect();
-        assert_eq!(names,vec!["list_messages","search_messages","get_message_context","get_source_status"]);
+        assert_eq!(names,vec!["list_messages","list_recent_messages","search_messages","get_message_context","get_source_status"]);
         let resources=p.rpc(3,"resources/list",json!({}));
         assert_eq!(resources["result"]["resources"][0]["uri"],"lmh://sources");
         let templates=p.rpc(4,"resources/templates/list",json!({}));
@@ -766,7 +766,7 @@ fn live_read_grant_searches_and_sees_messages_ingested_after_start() {
     let mut names: Vec<&str> = tools["result"]["tools"].as_array().unwrap()
         .iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort_unstable();
-    assert_eq!(names, ["get_message_context", "list_conversations", "list_messages", "search_messages"]);
+    assert_eq!(names, ["get_message_context", "list_conversations", "list_messages", "list_recent_messages", "search_messages"]);
 
     let first = child.call(3, "search_messages", json!({"query": "needle"}));
     assert_eq!(structured(&first)["total"], 1, "{first}");
@@ -828,7 +828,7 @@ fn live_read_scoped_grant_exposes_status_resources_prompts_and_context() {
         .collect();
     assert_eq!(
         names,
-        ["list_messages", "search_messages", "get_message_context", "get_source_status"]
+        ["list_messages", "list_recent_messages", "search_messages", "get_message_context", "get_source_status"]
     );
 
     let status = child.call(3, "get_source_status", json!({}));
@@ -939,4 +939,112 @@ fn live_read_sync_sources_and_snapshot_rejection() {
     snap_child.initialize("2025-11-25");
     let denied = snap_child.call(2, "sync_sources", json!({}));
     assert_eq!(denied["error"]["code"], -32602);
+}
+
+#[test]
+fn live_read_batch_recent_messages_and_rich_media_fields() {
+    use local_message_hub_rs::events::{IngestRequest, MessageMeta, NormalizedMessage};
+    let fixture = LiveFixture::new();
+    let (token, hash) = generate_token().unwrap();
+    let grants = fixture.dir.path().join("batch-grants.json");
+    fs::write(
+        &grants,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "grants": [{
+                "id": "live.batch",
+                "kind": "tool",
+                "permissions": ["conversations.read", "messages.read"],
+                "token_sha256": hash
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fixture
+        .archive
+        .ingest_with_meta(
+            "fixture.rich",
+            IngestRequest {
+                idempotency_key: "rich-1".into(),
+                messages: vec![
+                    NormalizedMessage {
+                        platform: "qq".into(),
+                        account_id: "alpha".into(),
+                        conversation_id: "room-a".into(),
+                        message_id: "img1".into(),
+                        title: Some("Room A".into()),
+                        sender_id: Some("alpha".into()),
+                        sender_name: Some("Me".into()),
+                        timestamp: 100,
+                        is_self: true,
+                        text: Some("[图片: timetable.png]".into()),
+                    },
+                    NormalizedMessage {
+                        platform: "qq".into(),
+                        account_id: "alpha".into(),
+                        conversation_id: "room-b".into(),
+                        message_id: "card1".into(),
+                        title: Some("Room B".into()),
+                        sender_id: Some("bob".into()),
+                        sender_name: Some("Bob".into()),
+                        timestamp: 200,
+                        is_self: false,
+                        text: Some("[卡片: 作业通知]".into()),
+                    },
+                ],
+            },
+            &[
+                MessageMeta {
+                    msg_type: Some("image".into()),
+                    media_url: Some("/cache/timetable.png".into()),
+                    file_name: Some("timetable.png".into()),
+                    raw_type: Some("2".into()),
+                    extra: Some(json!({"local_path": "/cache/timetable.png"}).to_string()),
+                },
+                MessageMeta {
+                    msg_type: Some("link".into()),
+                    media_url: Some("https://example.com/hw".into()),
+                    file_name: None,
+                    raw_type: Some("10".into()),
+                    extra: Some(json!({"card": {"title": "作业通知", "url": "https://example.com/hw"}}).to_string()),
+                },
+            ],
+        )
+        .unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_local-message-hub-rs"));
+    command
+        .args(["mcp", "--live"])
+        .arg(fixture.archive.path().parent().unwrap())
+        .arg("--grants")
+        .arg(&grants)
+        .args(["--plugin-id", "live.batch"])
+        .env("LMH_PLUGIN_TOKEN", &token);
+    let mut child = Proc::new(command);
+    child.initialize("2025-11-25");
+
+    let batch = child.call(
+        2,
+        "list_recent_messages",
+        json!({
+            "platform": "qq",
+            "account_id": "alpha",
+            "conversation_ids": ["room-a", "room-b"],
+            "limit": 150
+        }),
+    );
+    let body = structured(&batch);
+    assert_eq!(body["total"], 2, "{batch}");
+    assert_eq!(body["items"][0]["id"], "card1");
+    assert_eq!(body["items"][0]["type"], "link");
+    assert_eq!(body["items"][0]["media_url"], "https://example.com/hw");
+    assert_eq!(body["items"][0]["extra"]["card"]["title"], "作业通知");
+    assert_eq!(body["items"][0]["is_self"], false);
+    assert_eq!(body["items"][1]["id"], "img1");
+    assert_eq!(body["items"][1]["type"], "image");
+    assert_eq!(body["items"][1]["file_name"], "timetable.png");
+    assert_eq!(body["items"][1]["media_url"], "/cache/timetable.png");
+    assert_eq!(body["items"][1]["is_self"], true);
 }

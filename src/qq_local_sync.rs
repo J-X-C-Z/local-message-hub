@@ -2,7 +2,7 @@
 //! Unlocks DPAPI-protected keys from `qq-local.json`, decrypts `nt_msg.db` + `-wal`
 //! into a local cache, decodes protobuf message payloads, and ingests into `EventStore`.
 
-use crate::events::{EventStore, IngestRequest, NormalizedMessage};
+use crate::events::{EventStore, IngestRequest, MessageMeta, NormalizedMessage};
 use crate::local_crypto::{aes_cbc_decrypt, dpapi_unprotect, md5_hex, parse_pb_fields, pb_find, PbValue};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use ring::pbkdf2;
@@ -229,9 +229,10 @@ impl QQLocalSyncer {
             let sel_self = if cols.contains("40033") { "\"40033\"" } else { "NULL" };
             let sel_sname = if cols.contains("40090") { "\"40090\"" } else if cols.contains("40093") { "\"40093\"" } else { "NULL" };
             let sel_id = if cols.contains("40001") { "\"40001\"" } else { "NULL" };
+            let sel_send_type = if cols.contains("40004") { "\"40004\"" } else { "NULL" };
 
             let sql = format!(
-                "SELECT rowid, \"40050\", \"40800\", {sel_sender}, {sel_self}, {sel_sname}, {sel_id} \
+                "SELECT rowid, \"40050\", \"40800\", {sel_sender}, {sel_self}, {sel_sname}, {sel_id}, {sel_send_type} \
                  FROM \"{table}\" WHERE {where_sql} ORDER BY \"40050\" {order}, rowid {order} LIMIT {limit}"
             );
 
@@ -249,7 +250,8 @@ impl QQLocalSyncer {
                     let s2 = val_to_string(r.get_ref(4)?);
                     let sname = val_to_string(r.get_ref(5)?);
                     let sid_col = val_to_string(r.get_ref(6)?);
-                    Ok((rowid, ts, blob, s1, s2, sname, sid_col))
+                    let send_type: Option<i64> = r.get::<_, Option<i64>>(7).ok().flatten();
+                    Ok((rowid, ts, blob, s1, s2, sname, sid_col, send_type))
                 }) {
                     for item in iter.flatten() {
                         rows_data.push(item);
@@ -280,11 +282,20 @@ impl QQLocalSyncer {
 
             let conv_tag = &md5_hex(peer_id.as_bytes())[..12];
             let mut normalized = Vec::with_capacity(rows_data.len());
+            let mut metas = Vec::with_capacity(rows_data.len());
             let mut newest = QQCursor::default();
 
-            for (rowid, ts, blob, s1, s2, sname, sid_col) in &rows_data {
-                let sender = if !s1.is_empty() { s1.clone() } else { s2.clone() };
-                let is_self = s2 == &account_id || uins.get(&sender).is_some_and(|u| u == &account_id);
+            for (rowid, ts, blob, s1, s2, sname, sid_col, send_type) in &rows_data {
+                let is_self = is_qq_self(*send_type, s1, s2, &account_id, &uins);
+                let sender = if !s1.is_empty() {
+                    s1.clone()
+                } else if !s2.is_empty() {
+                    s2.clone()
+                } else if is_self {
+                    account_id.clone()
+                } else {
+                    String::new()
+                };
                 let sender_name = if !sname.is_empty() {
                     Some(sname.clone())
                 } else if !sender.is_empty() {
@@ -297,7 +308,7 @@ impl QQLocalSyncer {
                 } else {
                     format!("qq:{conv_tag}:db:{table}:{rowid}")
                 };
-                let text = decode_qq_protobuf(&blob);
+                let (text, meta) = decode_qq_message(blob);
                 normalized.push(NormalizedMessage {
                     platform: "qq".to_string(),
                     account_id: account_id.clone(),
@@ -310,13 +321,17 @@ impl QQLocalSyncer {
                     is_self,
                     text: Some(text),
                 });
+                metas.push(meta);
                 newest = QQCursor {
                     last_time: *ts,
                     last_rowid: *rowid,
                 };
             }
 
-            for chunk in normalized.chunks(MAX_BATCH_MESSAGES) {
+            for (chunk, meta_chunk) in normalized
+                .chunks(MAX_BATCH_MESSAGES)
+                .zip(metas.chunks(MAX_BATCH_MESSAGES))
+            {
                 let idem = sha256_hex(&format!(
                     "qq-live:{}:{}:{}:{}:{}",
                     account_id,
@@ -326,12 +341,13 @@ impl QQLocalSyncer {
                     chunk.len()
                 ));
                 let receipt = store
-                    .ingest(
+                    .ingest_with_meta(
                         PRODUCER_ID,
                         IngestRequest {
                             idempotency_key: idem,
                             messages: chunk.to_vec(),
                         },
+                        meta_chunk,
                     )
                     .map_err(|e| format!("qq ingest failed: {e}"))?;
                 total_created += receipt.created;
@@ -581,9 +597,49 @@ fn decrypt_qq_db(src: &Path, wal: Option<&Path>, dst: &Path, password: &str) -> 
     Ok(())
 }
 
-fn decode_qq_protobuf(blob: &[u8]) -> String {
+fn is_qq_self(
+    send_type: Option<i64>,
+    s1: &str,
+    s2: &str,
+    account_id: &str,
+    uins: &HashMap<String, String>,
+) -> bool {
+    if send_type == Some(1) {
+        return true;
+    }
+    if account_id.is_empty() {
+        return false;
+    }
+    s1 == account_id
+        || s2 == account_id
+        || (!s1.is_empty() && uins.get(s1).is_some_and(|u| u == account_id))
+        || (!s2.is_empty() && uins.get(s2).is_some_and(|u| u == account_id))
+}
+
+fn pb_str(fields: &[crate::local_crypto::PbField<'_>], num: u32) -> Option<String> {
+    match pb_find(fields, num, 0) {
+        Some(PbValue::Bytes(b)) => {
+            let s = String::from_utf8_lossy(b).trim().to_string();
+            if s.is_empty() { None } else { Some(s) }
+        }
+        _ => None,
+    }
+}
+
+fn pb_int(fields: &[crate::local_crypto::PbField<'_>], num: u32) -> Option<u64> {
+    match pb_find(fields, num, 0) {
+        Some(PbValue::Varint(v)) => Some(v),
+        _ => None,
+    }
+}
+
+fn decode_qq_message(blob: &[u8]) -> (String, MessageMeta) {
+    let mut meta = MessageMeta {
+        msg_type: Some("text".to_string()),
+        ..Default::default()
+    };
     let Ok(fields) = parse_pb_fields(blob) else {
-        return "[无法解析的 QQ 消息]".to_string();
+        return ("[无法解析的 QQ 消息]".to_string(), meta);
     };
     let mut elements: Vec<&[u8]> = fields
         .iter()
@@ -595,53 +651,191 @@ fn decode_qq_protobuf(blob: &[u8]) -> String {
         elements.push(blob);
     }
     let mut parts = Vec::new();
+    let mut extra = serde_json::Map::new();
+    let mut primary_type: Option<&'static str> = None;
+
     for el in elements.into_iter().take(101) {
         let Ok(detail) = parse_pb_fields(el) else { continue };
         let kind = match pb_find(&detail, 45002, 0) {
             Some(PbValue::Varint(v)) => Some(v),
             _ => None,
         };
-        let text = match pb_find(&detail, 45101, 0) {
-            Some(PbValue::Bytes(b)) => String::from_utf8_lossy(b).to_string(),
-            _ => String::new(),
-        };
+        let text = pb_str(&detail, 45101).unwrap_or_default();
         match kind {
             Some(1) | None if !text.is_empty() => parts.push(text),
-            Some(2) => parts.push("[图片]".to_string()),
-            Some(3) => parts.push("[文件]".to_string()),
+            Some(2) => {
+                primary_type.get_or_insert("image");
+                let fname = pb_str(&detail, 45401);
+                let local_path = pb_str(&detail, 45402);
+                let md5 = pb_str(&detail, 45403);
+                let size = pb_int(&detail, 45405);
+                let width = pb_int(&detail, 45410);
+                let height = pb_int(&detail, 45411);
+                if meta.file_name.is_none() {
+                    meta.file_name = fname.clone();
+                }
+                if meta.media_url.is_none() {
+                    meta.media_url = local_path
+                        .clone()
+                        .or_else(|| md5.as_ref().map(|m| format!("qq-media://{m}")));
+                }
+                if let Some(p) = local_path {
+                    extra.insert("local_path".into(), serde_json::json!(p));
+                }
+                if let Some(m) = md5 {
+                    extra.insert("media_id".into(), serde_json::json!(m));
+                }
+                if let Some(sz) = size {
+                    extra.insert("file_size".into(), serde_json::json!(sz));
+                }
+                if let (Some(w), Some(h)) = (width, height) {
+                    extra.insert("width".into(), serde_json::json!(w));
+                    extra.insert("height".into(), serde_json::json!(h));
+                }
+                parts.push(
+                    fname
+                        .map(|n| format!("[图片: {n}]"))
+                        .unwrap_or_else(|| "[图片]".to_string()),
+                );
+            }
+            Some(3) => {
+                primary_type.get_or_insert("file");
+                let fname = pb_str(&detail, 45401);
+                let local_path = pb_str(&detail, 45402);
+                let md5 = pb_str(&detail, 45403);
+                let size = pb_int(&detail, 45405);
+                if meta.file_name.is_none() {
+                    meta.file_name = fname.clone();
+                }
+                if meta.media_url.is_none() {
+                    meta.media_url = local_path.clone();
+                }
+                if let Some(n) = &fname {
+                    extra.insert("file_name".into(), serde_json::json!(n));
+                }
+                if let Some(p) = local_path {
+                    extra.insert("local_path".into(), serde_json::json!(p));
+                }
+                if let Some(m) = md5 {
+                    extra.insert("media_id".into(), serde_json::json!(m));
+                }
+                if let Some(sz) = size {
+                    extra.insert("file_size".into(), serde_json::json!(sz));
+                }
+                parts.push(
+                    fname
+                        .map(|n| format!("[文件: {n}]"))
+                        .unwrap_or_else(|| "[文件]".to_string()),
+                );
+            }
             Some(4) => {
-                if let Some(PbValue::Bytes(b)) = pb_find(&detail, 45923, 0) {
-                    let tr = String::from_utf8_lossy(b);
-                    if !tr.is_empty() {
-                        parts.push(tr.to_string());
-                    } else {
-                        parts.push("[语音]".to_string());
-                    }
+                primary_type.get_or_insert("voice");
+                if let Some(tr) = pb_str(&detail, 45923) {
+                    parts.push(tr);
                 } else {
                     parts.push("[语音]".to_string());
                 }
             }
-            Some(5) => parts.push("[视频]".to_string()),
+            Some(5) => {
+                primary_type.get_or_insert("video");
+                let fname = pb_str(&detail, 45401);
+                let local_path = pb_str(&detail, 45402);
+                if meta.file_name.is_none() {
+                    meta.file_name = fname;
+                }
+                if meta.media_url.is_none() {
+                    meta.media_url = local_path;
+                }
+                parts.push("[视频]".to_string());
+            }
             Some(6) => {
-                let name = match pb_find(&detail, 47602, 0) {
-                    Some(PbValue::Bytes(b)) => String::from_utf8_lossy(b).to_string(),
-                    _ => String::new(),
-                };
+                primary_type.get_or_insert("sticker");
+                let name = pb_str(&detail, 47602).unwrap_or_default();
                 parts.push(if name.is_empty() { "[表情]".to_string() } else { format!("[{name}]") });
             }
             Some(7) => {
-                let qtext = match pb_find(&detail, 47413, 0) {
-                    Some(PbValue::Bytes(b)) => String::from_utf8_lossy(b).to_string(),
-                    _ => String::new(),
-                };
+                let qtext = pb_str(&detail, 47413).unwrap_or_default();
                 if !qtext.is_empty() {
+                    extra.insert("quote".into(), serde_json::json!({"text": qtext}));
                     parts.push(format!("[引用: {qtext}]"));
                 } else {
                     parts.push("[引用消息]".to_string());
                 }
+                if !text.is_empty() {
+                    parts.push(text);
+                }
             }
-            Some(10) => parts.push("[卡片]".to_string()),
-            Some(11) => parts.push("[商城表情]".to_string()),
+            Some(10) => {
+                primary_type.get_or_insert("link");
+                let raw_ark = pb_str(&detail, 47901)
+                    .or_else(|| (!text.is_empty()).then_some(text))
+                    .or_else(|| {
+                        detail.iter().find_map(|f| {
+                            if let PbValue::Bytes(b) = f.value {
+                                std::str::from_utf8(b)
+                                    .ok()
+                                    .map(str::trim)
+                                    .filter(|s| s.starts_with('{') && s.ends_with('}'))
+                                    .map(str::to_string)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                if let Some(ark_str) = raw_ark {
+                    if let Ok(ark) = serde_json::from_str::<serde_json::Value>(&ark_str) {
+                        let news = ark.pointer("/meta/news");
+                        let detail_1 = ark.pointer("/meta/detail_1");
+                        let title = news
+                            .and_then(|v| v.get("title"))
+                            .or_else(|| detail_1.and_then(|v| v.get("title")))
+                            .or_else(|| ark.get("prompt"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string);
+                        let desc = news
+                            .and_then(|v| v.get("desc"))
+                            .or_else(|| detail_1.and_then(|v| v.get("desc")))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string);
+                        let url = news
+                            .and_then(|v| v.get("jumpUrl"))
+                            .or_else(|| detail_1.and_then(|v| v.get("qqdocurl")))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string);
+                        if meta.media_url.is_none() {
+                            meta.media_url = url.clone();
+                        }
+                        let mut card = serde_json::Map::new();
+                        if let Some(t) = &title {
+                            card.insert("title".into(), serde_json::json!(t));
+                        }
+                        if let Some(d) = &desc {
+                            card.insert("description".into(), serde_json::json!(d));
+                        }
+                        if let Some(u) = &url {
+                            card.insert("url".into(), serde_json::json!(u));
+                        }
+                        if !card.is_empty() {
+                            extra.insert("card".into(), serde_json::Value::Object(card));
+                        }
+                        let summary = match (title, desc) {
+                            (Some(t), Some(d)) if d != t => format!("[卡片: {t}] {d}"),
+                            (Some(t), _) => format!("[卡片: {t}]"),
+                            (None, Some(d)) => format!("[卡片] {d}"),
+                            (None, None) => "[卡片]".to_string(),
+                        };
+                        parts.push(summary);
+                    } else {
+                        parts.push(format!("[卡片: {ark_str}]"));
+                    }
+                } else {
+                    parts.push("[卡片]".to_string());
+                }
+            }
+            Some(11) => {
+                primary_type.get_or_insert("sticker");
+                parts.push("[商城表情]".to_string());
+            }
             _ => {
                 if !text.is_empty() {
                     parts.push(text);
@@ -649,12 +843,19 @@ fn decode_qq_protobuf(blob: &[u8]) -> String {
             }
         }
     }
+    if let Some(t) = primary_type {
+        meta.msg_type = Some(t.to_string());
+    }
+    if !extra.is_empty() {
+        meta.extra = Some(serde_json::Value::Object(extra).to_string());
+    }
     let joined = parts.join("");
-    if joined.trim().is_empty() {
+    let final_text = if joined.trim().is_empty() {
         "[QQ 消息]".to_string()
     } else {
         joined
-    }
+    };
+    (final_text, meta)
 }
 
 fn load_qq_profiles(db: &Path, profiles: &mut HashMap<String, String>, uins: &mut HashMap<String, String>) {
@@ -766,4 +967,70 @@ fn sha256_hex(input: &str) -> String {
     let mut h = Sha256::new();
     h.update(input.as_bytes());
     hex::encode(h.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    fn pb_bytes(field: u32, data: &[u8], out: &mut Vec<u8>) {
+        encode_varint(((field as u64) << 3) | 2, out);
+        encode_varint(data.len() as u64, out);
+        out.extend_from_slice(data);
+    }
+
+    fn pb_varint(field: u32, val: u64, out: &mut Vec<u8>) {
+        encode_varint((field as u64) << 3, out);
+        encode_varint(val, out);
+    }
+
+    #[test]
+    fn qq_self_detection_checks_send_type_uid_and_uin_map() {
+        let mut uins = HashMap::new();
+        uins.insert("u_self".to_string(), "10001".to_string());
+        assert!(is_qq_self(Some(1), "", "", "10001", &uins));
+        assert!(is_qq_self(None, "10001", "", "10001", &uins));
+        assert!(is_qq_self(None, "u_self", "", "10001", &uins));
+        assert!(!is_qq_self(Some(0), "u_other", "20002", "10001", &uins));
+    }
+
+    #[test]
+    fn qq_decode_extracts_image_file_quote_and_ark_card() {
+        let mut img_el = Vec::new();
+        pb_varint(45002, 2, &mut img_el);
+        pb_bytes(45401, b"schedule.png", &mut img_el);
+        pb_bytes(45402, b"/cache/schedule.png", &mut img_el);
+        pb_bytes(45403, b"imgmd5", &mut img_el);
+        pb_varint(45405, 4096, &mut img_el);
+        let mut msg = Vec::new();
+        pb_bytes(40800, &img_el, &mut msg);
+        let (txt, meta) = decode_qq_message(&msg);
+        assert_eq!(txt, "[图片: schedule.png]");
+        assert_eq!(meta.msg_type.as_deref(), Some("image"));
+        assert_eq!(meta.file_name.as_deref(), Some("schedule.png"));
+        assert_eq!(meta.media_url.as_deref(), Some("/cache/schedule.png"));
+
+        let mut ark_el = Vec::new();
+        pb_varint(45002, 10, &mut ark_el);
+        let ark = r#"{"meta":{"news":{"title":"作业提交","desc":"今晚截止","jumpUrl":"https://example.com/hw"}}}"#;
+        pb_bytes(47901, ark.as_bytes(), &mut ark_el);
+        let mut ark_msg = Vec::new();
+        pb_bytes(40800, &ark_el, &mut ark_msg);
+        let (atxt, ameta) = decode_qq_message(&ark_msg);
+        assert!(atxt.contains("作业提交") && atxt.contains("今晚截止"));
+        assert_eq!(ameta.msg_type.as_deref(), Some("link"));
+        assert_eq!(ameta.media_url.as_deref(), Some("https://example.com/hw"));
+    }
 }

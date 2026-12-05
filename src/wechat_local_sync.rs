@@ -2,7 +2,7 @@
 //! Reads encrypted WeChat databases read-only using keys cached in `wechat.json`,
 //! merges active `-wal` frames into a local cache, and ingests new messages into `EventStore`.
 
-use crate::events::{EventStore, IngestRequest, NormalizedMessage};
+use crate::events::{EventStore, IngestRequest, MessageMeta, NormalizedMessage};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -217,8 +217,9 @@ impl WeChatLocalSyncer {
 
             let mut newest_cursor = cursor.clone().unwrap_or_default();
             let mut normalized = Vec::with_capacity(rows.len());
+            let mut metas = Vec::with_capacity(rows.len());
             for row in &rows {
-                let is_self = !row.sender_username.is_empty() && row.sender_username == cfg.account;
+                let is_self = is_wechat_self(&row.sender_username, &cfg.account);
                 let sender_id = if row.sender_username.is_empty() {
                     None
                 } else {
@@ -245,6 +246,7 @@ impl WeChatLocalSyncer {
                     is_self,
                     text: Some(row.text.clone()),
                 });
+                metas.push(row.meta.clone());
                 newest_cursor = SyncCursor {
                     sort_seq: row.sort_seq,
                     shard: row.shard.clone(),
@@ -252,7 +254,10 @@ impl WeChatLocalSyncer {
                 };
             }
 
-            for chunk in normalized.chunks(MAX_BATCH_MESSAGES) {
+            for (chunk, meta_chunk) in normalized
+                .chunks(MAX_BATCH_MESSAGES)
+                .zip(metas.chunks(MAX_BATCH_MESSAGES))
+            {
                 let first_id = &chunk[0].message_id;
                 let last_id = &chunk[chunk.len() - 1].message_id;
                 let idem = sha256_hex(&format!(
@@ -268,7 +273,7 @@ impl WeChatLocalSyncer {
                     messages: chunk.to_vec(),
                 };
                 let receipt = store
-                    .ingest(PRODUCER_ID, req)
+                    .ingest_with_meta(PRODUCER_ID, req, meta_chunk)
                     .map_err(|e| format!("ingest failed: {e}"))?;
                 total_created += receipt.created;
                 total_revised += receipt.revised;
@@ -544,6 +549,7 @@ struct MsgRow {
     server_id: String,
     sender_username: String,
     text: String,
+    meta: MessageMeta,
 }
 
 fn read_messages_for_session(
@@ -622,7 +628,7 @@ fn read_messages_for_session(
                 _ => Vec::new(),
             };
             let sender_username = sender_map.get(&real_sender_id).cloned().unwrap_or_default();
-            let text = decode_wechat_content(&raw_bytes, local_type);
+            let (text, meta) = decode_wechat_message(&raw_bytes, local_type);
             Ok(MsgRow {
                 local_id,
                 sort_seq,
@@ -631,6 +637,7 @@ fn read_messages_for_session(
                 server_id,
                 sender_username,
                 text,
+                meta,
             })
         });
         if let Ok(iter) = mapped {
@@ -675,6 +682,35 @@ fn load_name2id(conn: &Connection) -> HashMap<i64, String> {
     map
 }
 
+fn is_wechat_self(sender: &str, account: &str) -> bool {
+    if sender.is_empty() || account.is_empty() {
+        return false;
+    }
+    sender == account
+        || account
+            .strip_prefix(sender)
+            .is_some_and(|rest| rest.starts_with('_'))
+        || sender
+            .strip_prefix(account)
+            .is_some_and(|rest| rest.starts_with('_'))
+}
+
+fn msg_type_name(local_type: i64) -> &'static str {
+    let low = (local_type as u64) & 0xffff_ffff;
+    match low {
+        1 => "text",
+        3 => "image",
+        34 => "voice",
+        43 => "video",
+        47 | 11000 => "sticker",
+        48 => "location",
+        49 => "card",
+        50 => "call",
+        10000 => "system",
+        _ => "text",
+    }
+}
+
 fn msg_type_label(local_type: i64) -> &'static str {
     let low = (local_type as u64) & 0xffff_ffff;
     match low {
@@ -691,11 +727,55 @@ fn msg_type_label(local_type: i64) -> &'static str {
     }
 }
 
-fn decode_wechat_content(raw: &[u8], local_type: i64) -> String {
-    let label = msg_type_label(local_type);
-    if raw.is_empty() {
-        return format!("[{label}]");
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = start + xml[start..].find(&close)?;
+    let raw = xml[start..end].trim();
+    let inner = raw
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+        .unwrap_or(raw)
+        .trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(
+            inner
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'"),
+        )
     }
+}
+
+fn extract_xml_attr(xml: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let start = xml.find(&needle)? + needle.len();
+    let end = start + xml[start..].find('"')?;
+    let val = xml[start..end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn maybe_decompress_zlib(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() >= 2 && raw[0] == 0x78 && matches!(raw[1], 0x01 | 0x5e | 0x9c | 0xda) {
+        let mut dec = flate2::read::ZlibDecoder::new(raw);
+        let mut out = Vec::new();
+        if dec.read_to_end(&mut out).is_ok() && !out.is_empty() {
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn extract_utf8_text(raw: &[u8]) -> Option<String> {
     if let Ok(s) = std::str::from_utf8(raw) {
         let cleaned = if raw.windows(2).any(|w| w == [0x01, 0x00]) {
             s.split('\x01').next().unwrap_or(s).trim()
@@ -703,21 +783,159 @@ fn decode_wechat_content(raw: &[u8], local_type: i64) -> String {
             s.trim()
         };
         if !cleaned.is_empty() {
-            return cleaned.to_string();
+            return Some(cleaned.to_string());
         }
-        return format!("[{label}]");
+        return None;
     }
-    // Extract longest printable UTF-8 slice if compressed/binary container
     let lossy = String::from_utf8_lossy(raw);
-    let printable: String = lossy
-        .chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
-        .collect();
-    let trimmed = printable.trim();
-    if trimmed.chars().count() >= 4 && !trimmed.contains('\u{FFFD}') {
-        return trimmed.to_string();
+    let mut best = String::new();
+    for segment in lossy.split('\u{FFFD}') {
+        let cleaned: String = segment
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+            .collect();
+        let trimmed = cleaned.trim();
+        if trimmed.chars().count() > best.chars().count() {
+            best = trimmed.to_string();
+        }
     }
-    format!("[{label}]")
+    if best.is_empty() {
+        None
+    } else {
+        Some(best)
+    }
+}
+
+fn decode_wechat_message(raw: &[u8], local_type: i64) -> (String, MessageMeta) {
+    let low = (local_type as u64) & 0xffff_ffff;
+    let label = msg_type_label(local_type);
+    let mut meta = MessageMeta {
+        msg_type: Some(msg_type_name(local_type).to_string()),
+        raw_type: Some(low.to_string()),
+        ..Default::default()
+    };
+
+    let decompressed = maybe_decompress_zlib(raw);
+    let bytes = decompressed.as_deref().unwrap_or(raw);
+    if bytes.is_empty() {
+        return (format!("[{label}]"), meta);
+    }
+
+    let Some(text) = extract_utf8_text(bytes) else {
+        return (format!("[{label}]"), meta);
+    };
+
+    if low == 3 && text.contains("<img") {
+        let md5 = extract_xml_attr(&text, "md5");
+        let length = extract_xml_attr(&text, "length").and_then(|v| v.parse::<u64>().ok());
+        let thumb_url = extract_xml_attr(&text, "cdnthumburl");
+        let big_url = extract_xml_attr(&text, "cdnbigimgurl");
+        meta.media_url = big_url.clone().or_else(|| thumb_url.clone()).or_else(|| md5.as_ref().map(|m| format!("wechat-media://{m}")));
+        let mut extra = serde_json::Map::new();
+        if let Some(m) = &md5 {
+            extra.insert("media_id".into(), serde_json::json!(m));
+        }
+        if let Some(sz) = length {
+            extra.insert("file_size".into(), serde_json::json!(sz));
+        }
+        if let Some(u) = big_url.or(thumb_url) {
+            extra.insert("url".into(), serde_json::json!(u));
+        }
+        if !extra.is_empty() {
+            meta.extra = Some(serde_json::Value::Object(extra).to_string());
+        }
+        return ("[图片]".to_string(), meta);
+    }
+
+    if low == 49 && text.contains("<appmsg") {
+        let app_type = extract_xml_tag(&text, "type").and_then(|v| v.parse::<i64>().ok());
+        let title = extract_xml_tag(&text, "title");
+        let des = extract_xml_tag(&text, "des");
+        let url = extract_xml_tag(&text, "url");
+        let appname = extract_xml_tag(&text, "appname")
+            .or_else(|| extract_xml_tag(&text, "sourcedisplayname"));
+        let totallen = extract_xml_tag(&text, "totallen").and_then(|v| v.parse::<u64>().ok());
+        let fileext = extract_xml_tag(&text, "fileext");
+
+        match app_type {
+            Some(6) => {
+                meta.msg_type = Some("file".to_string());
+                meta.file_name = title.clone();
+                let mut extra = serde_json::Map::new();
+                if let Some(name) = &title {
+                    extra.insert("file_name".into(), serde_json::json!(name));
+                }
+                if let Some(sz) = totallen {
+                    extra.insert("file_size".into(), serde_json::json!(sz));
+                }
+                if let Some(ext) = fileext {
+                    extra.insert("file_ext".into(), serde_json::json!(ext));
+                }
+                if !extra.is_empty() {
+                    meta.extra = Some(serde_json::Value::Object(extra).to_string());
+                }
+                let display = title
+                    .as_deref()
+                    .map(|t| format!("[文件: {t}]"))
+                    .unwrap_or_else(|| "[文件]".to_string());
+                return (display, meta);
+            }
+            Some(57) => {
+                meta.msg_type = Some("text".to_string());
+                let refer_block = text.find("<refermsg>").map(|i| &text[i..]);
+                let refer_sender = refer_block.and_then(|b| extract_xml_tag(b, "displayname"));
+                let refer_text = refer_block.and_then(|b| extract_xml_tag(b, "content"));
+                let mut qobj = serde_json::Map::new();
+                if let Some(rs) = &refer_sender {
+                    qobj.insert("sender".into(), serde_json::json!(rs));
+                }
+                if let Some(rt) = &refer_text {
+                    qobj.insert("text".into(), serde_json::json!(rt));
+                }
+                if !qobj.is_empty() {
+                    meta.extra = Some(serde_json::json!({"quote": qobj}).to_string());
+                }
+                let body = title.unwrap_or_default();
+                let formatted = match (body.is_empty(), refer_sender, refer_text) {
+                    (false, Some(s), Some(t)) => format!("{body}\n[引用 {s}: {t}]"),
+                    (false, None, Some(t)) => format!("{body}\n[引用: {t}]"),
+                    (false, _, None) => body,
+                    (true, _, Some(t)) => format!("[引用: {t}]"),
+                    (true, _, None) => "[引用消息]".to_string(),
+                };
+                return (formatted, meta);
+            }
+            _ => {
+                meta.msg_type = Some("link".to_string());
+                meta.media_url = url.clone();
+                let mut card = serde_json::Map::new();
+                if let Some(t) = &title {
+                    card.insert("title".into(), serde_json::json!(t));
+                }
+                if let Some(d) = &des {
+                    card.insert("description".into(), serde_json::json!(d));
+                }
+                if let Some(u) = &url {
+                    card.insert("url".into(), serde_json::json!(u));
+                }
+                if let Some(a) = &appname {
+                    card.insert("app_name".into(), serde_json::json!(a));
+                }
+                if !card.is_empty() {
+                    meta.extra = Some(serde_json::json!({"card": card}).to_string());
+                }
+                let display = match (title, des) {
+                    (Some(t), Some(d)) if d != t => format!("[卡片: {t}] {d}"),
+                    (Some(t), _) => format!("[卡片: {t}]"),
+                    (None, Some(d)) => format!("[卡片] {d}"),
+                    (None, None) => format!("[{label}]"),
+                };
+                return (display, meta);
+            }
+        }
+    }
+
+    (text, meta)
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -1080,5 +1298,50 @@ mod tests {
         let ct = hex::decode("f58c4c04d6e5f1ba779eabfb5f7bfbd6").unwrap();
         let expected = hex::decode("6bc1bee22e409f96e93d7e117393172a").unwrap();
         assert_eq!(aes256_cbc_decrypt(&key, &iv, &ct), expected);
+    }
+
+    #[test]
+    fn wechat_self_detection_handles_account_hash_suffix() {
+        assert!(is_wechat_self("wxid_abc123", "wxid_abc123"));
+        assert!(is_wechat_self("wxid_abc123", "wxid_abc123_9f0a"));
+        assert!(is_wechat_self("wxid_abc123_9f0a", "wxid_abc123"));
+        assert!(!is_wechat_self("wxid_other", "wxid_abc123_9f0a"));
+        assert!(!is_wechat_self("", "wxid_abc123"));
+    }
+
+    #[test]
+    fn wechat_decode_recovers_short_text_binary_prefix_and_xml_cards() {
+        let (short_txt, _) = decode_wechat_message(b"\xffok", 1);
+        assert_eq!(short_txt, "ok");
+
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all("收到！".as_bytes()).unwrap();
+        let compressed = enc.finish().unwrap();
+        let (z_txt, _) = decode_wechat_message(&compressed, 1);
+        assert_eq!(z_txt, "收到！");
+
+        let img_xml = br#"<msg><img md5="deadbeef" length="12345" cdnbigimgurl="https://example.com/a.jpg"/></msg>"#;
+        let (img_txt, img_meta) = decode_wechat_message(img_xml, 3);
+        assert_eq!(img_txt, "[图片]");
+        assert_eq!(img_meta.msg_type.as_deref(), Some("image"));
+        assert_eq!(img_meta.media_url.as_deref(), Some("https://example.com/a.jpg"));
+        assert!(img_meta.extra.as_deref().unwrap().contains("deadbeef"));
+
+        let file_xml = br#"<msg><appmsg><type>6</type><title>homework.pdf</title><totallen>2048</totallen><fileext>pdf</fileext></appmsg></msg>"#;
+        let (file_txt, file_meta) = decode_wechat_message(file_xml, 49);
+        assert_eq!(file_txt, "[文件: homework.pdf]");
+        assert_eq!(file_meta.msg_type.as_deref(), Some("file"));
+        assert_eq!(file_meta.file_name.as_deref(), Some("homework.pdf"));
+
+        let quote_xml = r#"<msg><appmsg><type>57</type><title>好的收到</title><refermsg><displayname>Alice</displayname><content>明天交作业</content></refermsg></appmsg></msg>"#.as_bytes();
+        let (q_txt, q_meta) = decode_wechat_message(quote_xml, 49);
+        assert!(q_txt.contains("好的收到") && q_txt.contains("Alice") && q_txt.contains("明天交作业"));
+        assert_eq!(q_meta.msg_type.as_deref(), Some("text"));
+
+        let link_xml = r#"<msg><appmsg><type>5</type><title>课程通知</title><des>本周五调课</des><url>https://example.com/notice</url></appmsg></msg>"#.as_bytes();
+        let (l_txt, l_meta) = decode_wechat_message(link_xml, 49);
+        assert!(l_txt.contains("课程通知") && l_txt.contains("本周五调课"));
+        assert_eq!(l_meta.msg_type.as_deref(), Some("link"));
+        assert_eq!(l_meta.media_url.as_deref(), Some("https://example.com/notice"));
     }
 }
