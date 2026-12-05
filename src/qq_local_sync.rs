@@ -100,11 +100,18 @@ impl QQLocalSyncer {
     }
 
     pub fn sync_once(&mut self, store: &EventStore) -> Result<QQSyncStats, String> {
+        self.sync_once_for(store, None)
+    }
+
+    pub(crate) fn sync_once_for(&mut self, store: &EventStore, expected: Option<&str>) -> Result<QQSyncStats, String> {
         let raw = fs::read_to_string(&self.config_path)
             .map_err(|e| format!("read qq config {}: {e}", self.config_path.display()))?;
         let cfg: QQConfigFile = serde_json::from_str(&raw).map_err(|e| format!("parse qq config: {e}"))?;
-        let password = unlock_qq_key(&cfg.key)?;
         let (msg_src, account_id) = discover_qq_db(cfg.data_dir.as_deref())?;
+        if expected.is_some_and(|account| account != account_id) {
+            return Err("configured source account does not match granted scope".into());
+        }
+        let password = unlock_qq_key(&cfg.key)?;
 
         if self.state.account_id != account_id {
             self.state = QQSyncState {

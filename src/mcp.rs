@@ -1,10 +1,11 @@
 use crate::{
     events::EventStore,
+    message_index::{self, Embeddings, Scope},
     mcp_incoming, mcp_metadata, mcp_scoped,
     mcp_sync::{self, LiveSyncConfig},
     plugins::{AccountScope, Permission, Plugin, PluginKind},
     snapshot::Snapshot,
-    store::{ContextQuery, Query, Store, StoreError},
+    store::{ContextQuery, Query, RankedSearch, Store, StoreError},
 };
 use serde_json::{Map, Value, json};
 use std::io::{self, BufRead, Write};
@@ -22,6 +23,7 @@ enum Tool {
     Messages,
     RecentMessages,
     Search,
+    Index,
     MessageContext,
     Contacts,
 }
@@ -32,6 +34,7 @@ enum Rule {
     Text { min: usize, max: usize },
     Number { min: i64, max: i64 },
     StringList { max_items: usize, min: usize, max: usize },
+    Choice(&'static [&'static str]),
 }
 
 #[derive(Clone, Copy)]
@@ -116,6 +119,20 @@ const SEARCH_FIELDS: &[Field] = &[
     field("cursor", false, 0, 128),
     LIMIT,
     OFFSET,
+    Field {
+        name: "mode",
+        required: false,
+        rule: Rule::Choice(&["keyword", "semantic", "hybrid"]),
+    },
+];
+const INDEX_FIELDS: &[Field] = &[
+    PLATFORM,
+    field("account_id", false, 1, 256),
+    Field {
+        name: "limit",
+        required: false,
+        rule: Rule::Number { min: 1, max: message_index::MAX_BATCH as i64 },
+    },
 ];
 const RECENT_MESSAGE_FIELDS: &[Field] = &[
     PLATFORM,
@@ -163,6 +180,7 @@ const TOOLS: &[Tool] = &[
     Tool::Messages,
     Tool::RecentMessages,
     Tool::Search,
+    Tool::Index,
     Tool::MessageContext,
     Tool::Contacts,
 ];
@@ -174,6 +192,7 @@ impl Tool {
             Self::Messages => MESSAGE_FIELDS,
             Self::RecentMessages => RECENT_MESSAGE_FIELDS,
             Self::Search => SEARCH_FIELDS,
+            Self::Index => INDEX_FIELDS,
             Self::MessageContext => CONTEXT_FIELDS,
             Self::Contacts => CONTACT_FIELDS,
         }
@@ -185,6 +204,7 @@ impl Tool {
             Self::Messages => "list_messages",
             Self::RecentMessages => "list_recent_messages",
             Self::Search => "search_messages",
+            Self::Index => "index_messages",
             Self::MessageContext => "get_message_context",
             Self::Contacts => "list_contacts",
         }
@@ -197,7 +217,13 @@ impl Tool {
                 Permission::Messages
             }
             Self::Contacts => Permission::Contacts,
+            Self::Index => Permission::McpSync,
         }
+    }
+
+    fn permitted(self, plugin: &Plugin, live: bool) -> bool {
+        plugin.permissions.contains(&self.permission()) && (self != Self::Index
+            || (live && plugin.permissions.contains(&Permission::Messages)))
     }
 
     fn description(self) -> &'static str {
@@ -210,8 +236,9 @@ impl Tool {
                 "Batch-scan recent messages across all or selected conversations with optional time window and cursor pagination."
             }
             Self::Search => {
-                "Search indexed message text. Optional account and conversation filters require an exact platform."
+                "Search message text in keyword (default), semantic, or hybrid mode. Ranked modes use offset pagination and a local model when available. Optional account and conversation filters require an exact platform."
             }
+            Self::Index => "Build or resume a bounded batch of local message embeddings and report pending work.",
             Self::MessageContext => {
                 "Get surrounding messages before and after an exact indexed message in a conversation."
             }
@@ -245,6 +272,7 @@ impl Tool {
                         "items": { "type": "string", "minLength": min, "maxLength": max }
                     })
                 }
+                Rule::Choice(choices) => json!({"type":"string","enum":choices}),
             };
             let schema = match (scope,field.name) {
                 (Some(scope),"platform") => json!({"type":"string","enum":[scope.platform]}),
@@ -255,7 +283,7 @@ impl Tool {
             properties.insert(field.name.to_owned(), schema);
         }
         let description = match (scope,self) {
-            (Some(_),Self::Search) => "Search indexed messages in the granted account only.",
+            (Some(_),Self::Search) => "Search messages in the granted account in keyword (default), semantic, or hybrid mode. Ranked modes use offset pagination.",
             _ => self.description(),
         };
         let mut definition = json!({
@@ -263,7 +291,8 @@ impl Tool {
             "inputSchema":{"type":"object","additionalProperties":false,"required":required,"properties":properties}
         });
         if annotated {
-            definition["annotations"] = json!({"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false});
+            let reads = self != Self::Index;
+            definition["annotations"] = json!({"readOnlyHint":reads,"destructiveHint":false,"idempotentHint":reads,"openWorldHint":false});
         }
         definition
     }
@@ -300,6 +329,7 @@ impl Tool {
                                     })
                                 })
                         }),
+                        Rule::Choice(choices) => value.as_str().is_some_and(|value| choices.contains(&value)),
                     };
                     if !valid {
                         return Err("Invalid tool argument type, length or range.");
@@ -307,7 +337,7 @@ impl Tool {
                 }
             }
         }
-        if matches!(self, Self::Search | Self::Conversations | Self::RecentMessages) {
+        if matches!(self, Self::Search | Self::Conversations | Self::RecentMessages | Self::Index) {
             let exact_platform = args
                 .get("platform")
                 .and_then(Value::as_str)
@@ -328,6 +358,7 @@ impl Tool {
         if let Some(term) = args.remove("query") {
             args.insert("q".to_owned(), term);
         }
+        args.remove("mode");
         args.entry("limit").or_insert(json!(50));
         serde_json::from_value(Value::Object(args)).map_err(|_| "Invalid tool arguments.")
     }
@@ -343,7 +374,7 @@ impl Tool {
             Self::Messages => store.messages(query),
             Self::RecentMessages | Self::Search => store.search(query),
             Self::Contacts => store.contacts(query),
-            Self::MessageContext => Err(StoreError::BadQuery("invalid tool dispatch")),
+            Self::MessageContext | Self::Index => Err(StoreError::BadQuery("invalid tool dispatch")),
         }
     }
 }
@@ -476,7 +507,7 @@ enum Archive {
     Snapshot(Snapshot, Store),
     Live(EventStore),
     /// Read tools and active sync over the live archive, so results are never older than the last sync.
-    LiveRead(EventStore, Store, LiveSyncConfig),
+    LiveRead(EventStore, Store, LiveSyncConfig, Embeddings),
 }
 
 /// Run detached snapshot MCP on pipes. CLI authenticates the supplied plugin.
@@ -511,7 +542,8 @@ pub fn serve_live_read_with_sync(
     plugin: Plugin,
     sync_config: LiveSyncConfig,
 ) -> io::Result<()> {
-    serve_archive(input, output, Archive::LiveRead(events, store, sync_config), plugin)
+    let embeddings = Embeddings::load(sync_config.embedding_model.as_deref());
+    serve_archive(input, output, Archive::LiveRead(events, store, sync_config, embeddings), plugin)
 }
 
 fn serve_archive(
@@ -642,7 +674,7 @@ fn serve_archive(
                 let mut tools: Vec<_> = TOOLS
                     .iter()
                     .copied()
-                    .filter(|tool| plugin.permissions.contains(&tool.permission()))
+                    .filter(|tool| tool.permitted(&plugin, is_live_read))
                     .map(|tool| tool.definition(structured,scope))
                     .collect();
                 if let Some(scope) = scope.filter(|_| supports_scoped_projection && plugin.permissions.contains(&Permission::McpSources)) {
@@ -655,8 +687,8 @@ fn serve_archive(
             }
             "tools/list" | "ping" => error(id, -32602, "Invalid params."),
             "tools/call" => match &archive {
-                Archive::Snapshot(snapshot,store) => call(id, params, false, None, &|| snapshot.verify().is_ok(), store, &plugin, scope, structured),
-                Archive::LiveRead(events,store,sync_config) => call(id, params, true, Some((events, sync_config)), &|| events.verify().is_ok(), store, &plugin, scope, structured),
+                Archive::Snapshot(snapshot,store) => call(id, params, None, &|| snapshot.verify().is_ok(), store, &plugin, scope, structured),
+                Archive::LiveRead(events,store,sync_config,embeddings) => call(id, params, Some((events, sync_config, embeddings)), &|| events.verify().is_ok(), store, &plugin, scope, structured),
                 Archive::Live(events) => call_live(id,params,events,&plugin,scope.unwrap(),structured),
             },
             "resources/list" | "resources/templates/list" | "resources/read" | "prompts/list" | "prompts/get"
@@ -665,7 +697,7 @@ fn serve_archive(
                     Archive::Snapshot(snapshot, store) => {
                         mcp_scoped::dispatch(method, params, &|| snapshot.verify().is_ok(), store, &plugin, scope.unwrap())
                     }
-                    Archive::LiveRead(events, store, _) => {
+                    Archive::LiveRead(events, store, ..) => {
                         mcp_scoped::dispatch(method, params, &|| events.verify().is_ok(), store, &plugin, scope.unwrap())
                     }
                     Archive::Live(_) => unreachable!(),
@@ -708,8 +740,7 @@ fn call_live(id: Value, params: Option<&Value>, events: &EventStore,
 fn call(
     id: Value,
     params: Option<&Value>,
-    is_live: bool,
-    live_sync: Option<(&EventStore, &LiveSyncConfig)>,
+    live: Option<(&EventStore, &LiveSyncConfig, &Embeddings)>,
     verify: &dyn Fn() -> bool,
     store: &Store,
     plugin: &Plugin,
@@ -739,26 +770,32 @@ fn call(
             return error(id,-32602,"Unknown or ungranted tool.");
         };
         if !mcp_scoped::status_args(&args,scope) { return tool_error(id,"Invalid or ungranted account scope."); }
-        return match mcp_scoped::status(verify,store,scope,is_live) {
-            Some(value) => tool_result(id,value,structured),
+        return match mcp_scoped::status(verify,store,scope,live.is_some()) {
+            Some(mut value) => {
+                if let Some((_, _, embeddings)) = live {
+                    value["message_index"] = embeddings.status_value();
+                }
+                tool_result(id,value,structured)
+            }
             None => tool_error(id,"Local query failed."),
         };
     }
     if name == mcp_sync::SYNC_TOOL {
-        let Some((events, sync_config)) = live_sync.filter(|_| plugin.permissions.contains(&Permission::McpSync)) else {
+        let Some((events, sync_config, embeddings)) = live.filter(|_| plugin.permissions.contains(&Permission::McpSync)) else {
             return error(id, -32602, "Unknown or ungranted tool.");
         };
-        return match mcp_sync::call(&args, events, sync_config, scope) {
+        let reads = plugin.permissions.contains(&Permission::Messages);
+        return match mcp_sync::call(&args, events, sync_config, scope, embeddings, reads) {
             Ok(value) => tool_result(id, value, structured),
             Err(message) => tool_error(id, message),
         };
     }
     let Some(tool) = TOOLS.iter().copied()
-        .find(|tool| tool.name() == name && plugin.permissions.contains(&tool.permission())) else {
+        .find(|tool| tool.name() == name && tool.permitted(plugin, live.is_some())) else {
         return error(id, -32602, "Unknown or ungranted tool.");
     };
     if let Some(scope) = scope {
-        if !matches!(tool, Tool::Messages | Tool::RecentMessages | Tool::Search | Tool::MessageContext)
+        if !matches!(tool, Tool::Messages | Tool::RecentMessages | Tool::Search | Tool::MessageContext | Tool::Index)
             || args.get("platform").is_some_and(|v| v.as_str() != Some(&scope.platform))
             || args.get("account_id").is_some_and(|v| v.as_str() != Some(&scope.account_id))
         {
@@ -766,6 +803,21 @@ fn call(
         }
         args.insert("platform".into(),json!(scope.platform));
         args.insert("account_id".into(),json!(scope.account_id));
+    }
+    if tool == Tool::Index {
+        let (events, _, embeddings) = live.expect("indexing requires a live archive");
+        if let Err(message) = tool.validate_args(&args, scope.is_some()) {
+            return tool_error(id, message);
+        }
+        let selection = Scope {
+            platform: args.get("platform").and_then(Value::as_str).filter(|&value| value != "all"),
+            account_id: args.get("account_id").and_then(Value::as_str),
+        };
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(message_index::DEFAULT_BATCH);
+        return match message_index::build(events, embeddings, selection, limit, false) {
+            Ok(value) => tool_result(id, value, structured),
+            Err(message) => tool_error(id, message),
+        };
     }
     if tool == Tool::MessageContext {
         let ctx = match tool.context_query(args, scope.is_some()) {
@@ -795,6 +847,11 @@ fn call(
         }
         return tool_result(id, value, structured);
     }
+    let mode = match args.get("mode").and_then(Value::as_str) {
+        Some("semantic") => Some(RankedSearch::Semantic),
+        Some("hybrid") => Some(RankedSearch::Hybrid),
+        _ => None,
+    };
     let mut q = match tool.query(args,scope.is_some()) {
         Ok(q) => q,
         Err(message) => return tool_error(id, message),
@@ -803,7 +860,11 @@ fn call(
     if !verify() {
         return tool_error(id, "Archive is no longer available.");
     }
-    let mut value = match tool.call(store, &q) {
+    let page = match mode {
+        Some(mode) => store.ranked_search(&q, mode, live.map(|(_, _, embeddings)| embeddings)),
+        None => tool.call(store, &q),
+    };
+    let mut value = match page {
         Ok(value) => value,
         Err(StoreError::BadQuery(message)) => return tool_error(id, message),
         Err(StoreError::TooLarge) => {

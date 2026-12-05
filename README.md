@@ -508,9 +508,60 @@ unscoped `tool` and scoped `desktop` grants keep their prior behavior.
   invoke a tool, send anything, or authorize an external action.
 - Supported protocol revisions: 2025-11-25, 2025-06-18 (also
   `structuredContent`), and 2025-03-26, 2024-11-05 (JSON text tool result).
-  Only verified detached v9 snapshots are supported. The scoped permission
-  set is intentionally not a drop-in replacement for the old broader
-  Python MCP server. No real app/account/provider was used in verification.
+  Snapshot sessions require a verified detached v9 snapshot. Ordinary live
+  sessions also support the message read tools and local search described below.
+
+### Local message vectors and hybrid search over stdio
+
+Launch the MCP server against an ordinary native archive with a local model file.
+
+```text
+local-message-hub-rs mcp --live <native-directory> --grants <grants.json> --plugin-id <id> --embedding-model <word2vec.txt>
+```
+
+Use a UTF-8 word2vec text file with a `vocabulary_size dimensions` header
+and one `token weight1 weight2 ...` line per entry. Choose pretrained weights
+for the languages in the archive. The loader accepts up to 64 MiB, 250,000
+words and 512 dimensions. For a small smoke test, `3 2`, `car 1 0`,
+`automobile 1 0` and `汽车 1 0` on separate lines make the three terms
+semantic matches. The Rust embedder averages word vectors and handles Han
+text with longest vocabulary matching. It uses the first 2,048 characters
+of each message. Model files and message text are processed locally with
+no downloads or service calls. Restart MCP after changing the file. The
+file's SHA-256 and the embedder version identify the model.
+
+- `index_messages` requires `messages.read` and `mcp.sync.run`. Pass an optional
+  `platform` and `account_id`, with an exact platform when specifying an account.
+  `limit` defaults to 200 and accepts 1–500. Repeat the same call until `pending`
+  reaches zero. The response includes `status`, `model_id`, `processed`,
+  `indexed`, `pending` and `elapsed_ms`. `processed` includes nonempty messages
+  whose words are absent from the model. `indexed` counts messages that produced
+  a vector in this call. The SQLite checkpoint persists across process restarts.
+  After replacing a model, use this tool to rebuild history for the new model.
+- `sync_sources` retains its existing `platform` argument and accepts the usual
+  `--wechat-config`, `--qq-config` and `--wecom-config` launcher options. With a
+  model, each successful source sync automatically processes up to 500 queued
+  messages in that source account, including self messages and revised text.
+  Index counts and timing appear under the source's `message_index`. Additional
+  calls resume queued work. Use `index_messages` for history already present
+  before the index was installed.
+- `search_messages` defaults to `mode: "keyword"`. Use `"semantic"` for cosine
+  search or `"hybrid"` for reciprocal rank fusion of FTS5 and cosine candidates.
+  Both ranked modes accept `platform`, `account_id`, `conversation_id`, `type`,
+  `start`, `end`, and `limit` (1–100). Exact-account grants apply to every mode.
+  Ranked pages use `offset` and report the number of recalled candidates as
+  `total`, up to 400 per retrieval method before deduplication. The keyword
+  candidates include literal matches in text whose FTS index is still pending.
+  Exact cosine scans use the message read deadline. Narrow the conversation or
+  time window when a large search reaches that deadline.
+
+When a model is missing or invalid, an explicit ranked search uses the
+existing keyword search and reports the effective mode and
+`message_index.status` (`model_missing` or `model_invalid`). The same model
+status appears in live `get_source_status` where granted. An unbuilt index,
+an out-of-vocabulary query, or a detached snapshot also uses keyword search,
+with its own status. Unit and stdio integration tests use synthetic local
+weights and run with `cargo test --offline --locked`.
 
 ### Bounded live MCP incoming notifications (rebuild-011)
 

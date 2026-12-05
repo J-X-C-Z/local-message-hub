@@ -1048,3 +1048,178 @@ fn live_read_batch_recent_messages_and_rich_media_fields() {
     assert_eq!(body["items"][1]["media_url"], "/cache/timetable.png");
     assert_eq!(body["items"][1]["is_self"], true);
 }
+
+fn hybrid_mcp(fixture: &LiveFixture, platform: &str, permissions: &[&str]) -> Command {
+    let (token, hash) = generate_token().unwrap();
+    let grants = fixture.dir.path().join("hybrid-grants.json");
+    fs::write(&grants, json!({"version": 1, "grants": [{
+        "id": "live.hybrid", "kind": "scoped-tool", "permissions": permissions,
+        "account_scope": {"platform": platform, "account_id": "alpha"}, "token_sha256": hash
+    }]}).to_string()).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_local-message-hub-rs"));
+    command.args(["mcp", "--live"]).arg(fixture.archive.path().parent().unwrap())
+        .arg("--grants").arg(&grants).args(["--plugin-id", "live.hybrid"])
+        .env("LMH_PLUGIN_TOKEN", token);
+    command
+}
+
+fn local_word_model(fixture: &LiveFixture) -> PathBuf {
+    let model = fixture.dir.path().join("synthetic-word2vec.txt");
+    fs::write(&model, "5 3\ncar 1 0 0\nautomobile 1 0 0\nservice 0 1 0\n汽车 1 0 0\n火车 0 0 1\n").unwrap();
+    model
+}
+
+#[test]
+fn live_ranked_search_resumes_and_fuses_only_granted_messages() {
+    let fixture = LiveFixture::new();
+    fixture.ingest("alpha", "semantic", "b1", false, "automobile");
+    fixture.ingest("beta", "semantic", "b2", false, "car automobile");
+    fixture.ingest("alpha", "shared", "b3", false, "car service");
+    fixture.ingest("alpha", "keyword", "b4", true, "carpet");
+    let model = local_word_model(&fixture);
+    let start = || {
+        let mut command = hybrid_mcp(&fixture, "qq", &["messages.read", "mcp.sync.run"]);
+        command.arg("--embedding-model").arg(&model);
+        let mut child = Proc::new(command);
+        child.initialize("2025-11-25");
+        child
+    };
+    let mut first = start();
+    let tools = first.rpc(2, "tools/list", json!({}));
+    let tools = tools["result"]["tools"].as_array().unwrap();
+    let index = tools.iter().find(|tool| tool["name"] == "index_messages").unwrap();
+    assert_eq!(index["annotations"]["readOnlyHint"], false);
+    assert_eq!(index["inputSchema"]["properties"]["account_id"]["enum"], json!(["alpha"]));
+    let denied = first.call(3, "index_messages", json!({"account_id":"beta"}));
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    let unbuilt = first.call(4, "search_messages", json!({"mode":"hybrid","query":"car"}));
+    assert_eq!(structured(&unbuilt)["message_index"]["status"], "index_unbuilt", "{unbuilt}");
+    let part = first.call(5, "index_messages", json!({"limit":1}));
+    assert_eq!(structured(&part)["indexed"], 1, "{part}");
+    assert_eq!(structured(&part)["pending"], 2);
+    assert!(structured(&part)["elapsed_ms"].as_u64().is_some());
+    first.send(json!({"jsonrpc":"2.0","method":"exit"}));
+    assert!(first.wait().success());
+
+    let mut child = start();
+    let rest = child.call(2, "index_messages", json!({"limit":2}));
+    assert_eq!(structured(&rest)["processed"], 2, "{rest}");
+    assert_eq!(structured(&rest)["indexed"], 1);
+    assert_eq!(structured(&rest)["pending"], 0);
+    assert_eq!(structured(&rest)["model_id"], structured(&part)["model_id"]);
+    let replay = child.call(3, "index_messages", json!({}));
+    assert_eq!(structured(&replay)["processed"], 0, "{replay}");
+
+    let keyword = child.call(4, "search_messages", json!({"query":"car"}));
+    assert_eq!(structured(&keyword)["items"][0]["id"], "shared", "{keyword}");
+    assert_eq!(structured(&keyword)["total"], 2);
+    assert!(structured(&keyword).get("mode").is_none());
+
+    let semantic = child.call(5, "search_messages", json!({"mode":"semantic","query":"汽车"}));
+    let body = structured(&semantic);
+    assert_eq!(body["mode"], "semantic", "{semantic}");
+    assert_eq!(body["total"], 2);
+    assert_eq!(body["items"][0]["id"], "semantic");
+    assert_eq!(body["items"][0]["account_id"], "alpha");
+
+    let hybrid = child.call(6, "search_messages", json!({"mode":"hybrid","query":"car","limit":1,
+        "conversation_id":"shared-room","start":"123","end":"123","type":"text"}));
+    let body = structured(&hybrid);
+    assert_eq!(body["mode"], "hybrid", "{hybrid}");
+    assert_eq!(body["total"], 3);
+    // The weaker vector hit outranks the closest synonym because it appears in both lanes.
+    assert_eq!(body["items"][0]["id"], "shared");
+    assert_eq!(body["has_more"], true);
+    assert_eq!(body["next_cursor"], Value::Null);
+    assert!(body["items"][0].get("extra").is_none());
+    let next = child.call(7, "search_messages", json!({"mode":"hybrid","query":"car","limit":2,"offset":1}));
+    let ids: Vec<_> = structured(&next)["items"].as_array().unwrap().iter().map(|item| item["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&"semantic") && ids.contains(&"keyword"), "{next}");
+    let filtered = child.call(8, "search_messages", json!({"mode":"hybrid","query":"car","start":"124"}));
+    assert_eq!(structured(&filtered)["total"], 0, "{filtered}");
+    let bad_cursor = child.call(81, "search_messages", json!({"mode":"hybrid","query":"car","cursor":"invalid"}));
+    assert_eq!(bad_cursor["result"]["isError"], true, "{bad_cursor}");
+
+    fixture.ingest("alpha", "semantic", "b5", false, "火车");
+    let stale = child.call(9, "search_messages", json!({"mode":"semantic","query":"car"}));
+    assert_eq!(structured(&stale)["total"], 1, "{stale}");
+    let revision = child.call(10, "index_messages", json!({"limit":1}));
+    assert_eq!(structured(&revision)["indexed"], 1, "{revision}");
+    let updated = child.call(11, "search_messages", json!({"mode":"semantic","query":"火车"}));
+    assert_eq!(structured(&updated)["items"][0]["id"], "semantic", "{updated}");
+}
+
+#[test]
+fn live_ranked_search_missing_model_uses_existing_keyword_results() {
+    let fixture = LiveFixture::new();
+    fixture.ingest("alpha", "visible", "b1", false, "car at the station");
+    fixture.ingest("beta", "foreign", "b2", false, "car outside exact scope");
+    let mut command = hybrid_mcp(&fixture, "qq", &["messages.read", "mcp.sources.read", "mcp.sync.run"]);
+    command.arg("--embedding-model").arg(fixture.dir.path().join("missing.txt"));
+    let mut child = Proc::new(command);
+    child.initialize("2025-11-25");
+    let fallback = child.call(2, "search_messages", json!({"mode":"hybrid","query":"car"}));
+    let body = structured(&fallback);
+    assert_eq!(body["mode"], "keyword", "{fallback}");
+    assert_eq!(body["requested_mode"], "hybrid");
+    assert_eq!(body["message_index"]["status"], "model_missing");
+    assert_eq!(body["total"], 1);
+    assert_eq!(body["items"][0]["id"], "visible");
+    let index = child.call(3, "index_messages", json!({}));
+    assert_eq!(structured(&index)["status"], "model_missing", "{index}");
+    assert_eq!(structured(&index)["indexed"], 0);
+    assert_eq!(structured(&index)["pending"], 1);
+    let status = child.call(4, "get_source_status", json!({}));
+    assert_eq!(structured(&status)["message_index"]["status"], "model_missing", "{status}");
+
+    let snapshot = Fixture::new();
+    let mut child = Proc::new(snapshot.command(TOOL, &snapshot.token));
+    child.initialize("2025-11-25");
+    let fallback = child.call(2, "search_messages", json!({"mode":"semantic","query":"example"}));
+    assert_eq!(structured(&fallback)["message_index"]["status"], "archive_unsupported", "{fallback}");
+    assert_eq!(structured(&fallback)["total"], 2);
+}
+
+#[test]
+fn live_sync_indexes_new_and_self_messages_in_scope() {
+    let fixture = LiveFixture::new();
+    let source = fixture.dir.path().join("synthetic-wecom");
+    fs::create_dir(&source).unwrap();
+    let db = Connection::open(source.join("message.db")).unwrap();
+    db.execute_batch("CREATE TABLE message_table(message_id INTEGER, sender_id TEXT, conversation_id TEXT,
+        content_type INTEGER, send_time INTEGER, content BLOB);").unwrap();
+    db.execute("INSERT INTO message_table VALUES (1,'peer','room',1,100,?)", [b"automobile".as_slice()]).unwrap();
+    drop(db);
+    let config = fixture.dir.path().join("synthetic-wecom.json");
+    fs::write(&config, json!({"database_root":source,"user_slot_id":"alpha",
+        "key_hex":"00000000000000000000000000000000"}).to_string()).unwrap();
+    let mut command = hybrid_mcp(&fixture, "wecom", &["messages.read", "mcp.sync.run"]);
+    command.arg("--embedding-model").arg(local_word_model(&fixture)).arg("--wecom-config").arg(&config);
+    let mut child = Proc::new(command);
+    child.initialize("2025-11-25");
+    let first = child.call(2, "sync_sources", json!({}));
+    let item = &structured(&first)["items"][0];
+    assert_eq!(item["status"], "ok", "{first}");
+    assert_eq!(item["created"], 1);
+    assert_eq!(item["message_index"]["indexed"], 1);
+    assert_eq!(item["message_index"]["pending"], 0);
+
+    Connection::open(source.join("message.db")).unwrap().execute(
+        "INSERT INTO message_table VALUES (2,'alpha','room',1,101,?)", [b"automobile service".as_slice()]).unwrap();
+    let second = child.call(3, "sync_sources", json!({}));
+    assert_eq!(structured(&second)["items"][0]["message_index"]["indexed"], 1, "{second}");
+    let semantic = child.call(4, "search_messages", json!({"mode":"semantic","query":"car","start":"101","end":"101"}));
+    assert_eq!(structured(&semantic)["total"], 1, "{semantic}");
+    assert_eq!(structured(&semantic)["items"][0]["id"], "wecom:room:2");
+    assert_eq!(structured(&semantic)["items"][0]["is_self"], true);
+    let retry = child.call(5, "sync_sources", json!({}));
+    assert_eq!(structured(&retry)["items"][0]["message_index"]["processed"], 0, "{retry}");
+
+    fs::write(&config, json!({"database_root":source,"user_slot_id":"beta",
+        "key_hex":"00000000000000000000000000000000"}).to_string()).unwrap();
+    let foreign = child.call(6, "sync_sources", json!({}));
+    assert_eq!(structured(&foreign)["items"][0]["status"], "error", "{foreign}");
+    let archive = Connection::open(fixture.archive.path()).unwrap();
+    let foreign_count: i64 = archive.query_row("SELECT count(*) FROM messages WHERE account_id='beta'", [], |row| row.get(0)).unwrap();
+    assert_eq!(foreign_count, 0);
+}

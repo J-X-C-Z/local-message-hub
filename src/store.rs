@@ -1,4 +1,4 @@
-use crate::events::EventStore;
+use crate::{events::EventStore, message_index::{self, Embeddings, Model}};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime};
 use regex::Regex;
@@ -9,6 +9,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    cmp::{Ordering, Reverse},
+    collections::{BinaryHeap, HashMap},
     io::{self, Write},
     path::Path,
     sync::LazyLock,
@@ -62,6 +64,22 @@ const MSG_JOIN: &str = "LEFT JOIN conversations c ON c.platform=m.platform AND c
 const MAX_OFFSET: i64 = 100_000;
 const MAX_SQL_ROW_BYTES: i32 = 2 * 1024 * 1024;
 const MAX_JSON_ROW_BYTES: usize = 4 * 1024 * 1024 - 512; // reserve envelope/cursor overhead
+const RANKED_CANDIDATES: usize = 400; // per lane, independent of the requested page
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RankedSearch {
+    Semantic,
+    Hybrid,
+}
+
+impl RankedSearch {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Semantic => "semantic",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -413,6 +431,57 @@ impl Store {
 
     pub fn search(&self, q: &Query) -> Result<Value> {
         self.message_page(q, false)
+    }
+
+    pub(crate) fn ranked_search(
+        &self, q: &Query, mode: RankedSearch, embeddings: Option<&Embeddings>,
+    ) -> Result<Value> {
+        let (limit, offset) = q.pages()?;
+        if !q.cursor.is_empty() {
+            return Err(bad("ranked search uses offset pagination"));
+        }
+        let fallback = |status, model_id| {
+            let mut page = self.search(q)?;
+            page["next_cursor"] = Value::Null;
+            page["mode"] = json!("keyword");
+            page["requested_mode"] = json!(mode.name());
+            page["message_index"] = json!({"status":status,"model_id":model_id});
+            Ok(page)
+        };
+        let Some(embeddings) = embeddings else { return fallback("archive_unsupported", None); };
+        let Some(model) = embeddings.model() else { return fallback(embeddings.status(), None); };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        if !message_index::installed(&tx)? {
+            return fallback("index_unbuilt", Some(model.id()));
+        }
+        let mut filters = message_scope(q, false);
+        append_message_metadata_filters(q, &mut filters)?;
+        if !has_ranked_index(&tx, &filters, model).map_err(ranked_sql_error)? {
+            return fallback("index_unbuilt", Some(model.id()));
+        }
+        let Some(vector) = model.embed(&q.q) else {
+            return fallback("query_out_of_vocabulary", Some(model.id()));
+        };
+        let semantic = vector_candidates(&tx, &filters, model, &vector, deadline).map_err(ranked_sql_error)?;
+        let ranked = match mode {
+            RankedSearch::Semantic => semantic,
+            RankedSearch::Hybrid => rrf(
+                &keyword_candidates(&tx, &filters, &q.q).map_err(ranked_sql_error)?, &semantic,
+            ),
+        };
+        let total = ranked.len();
+        let page: Vec<_> = ranked.into_iter().skip(offset as usize).take(limit as usize).collect();
+        let has_more = offset as usize + page.len() < total;
+        let sql = format!("SELECT {MSG_SELECT},substr(m.text,1,1200),{MSG_SEARCH_SELECT}
+            FROM json_each(?) ranked JOIN messages m ON m.rowid=ranked.value {MSG_JOIN}
+            ORDER BY ranked.key");
+        let (rows, _) = collect(&tx, &sql, &[Sql::Text(json!(page).to_string())],
+            &mut Budget::new(), limit as usize, |r| message(r, true))?;
+        let items: Vec<_> = rows.into_iter().map(|(_, _, value)| value).collect();
+        Ok(json!({"items":items,"total":total,"has_more":has_more,"next_cursor":null,
+            "mode":mode.name(),"message_index":embeddings.status_value()}))
     }
 
     /// Stock-style relative tie ordering for ordinary legacy reads. Keep
@@ -1072,10 +1141,137 @@ fn append_message_filters(db:&Connection,q:&Query,conditions:&mut Conditions)->R
 
 fn append_literal_filters(q:&Query,conditions:&mut Conditions)->Result<()> {
     if !q.q.is_empty(){conditions.push("m.text LIKE ? ESCAPE '\\'",like(&q.q));}
+    append_message_metadata_filters(q, conditions)
+}
+
+fn append_message_metadata_filters(q: &Query, conditions: &mut Conditions) -> Result<()> {
     if !q.kind_type.is_empty(){conditions.push("m.type = ?",q.kind_type.clone());}
     if let Some(start)=parse_bound(&q.start,false)?{conditions.push("m.timestamp >= ?",start);}
     if let Some(end)=parse_bound(&q.end,true)?{conditions.push("m.timestamp <= ?",end);}
     Ok(())
+}
+
+const EMBEDDING_MESSAGE: &str = "e.platform=m.platform AND e.account_id=m.account_id AND e.message_id=m.id";
+
+fn has_ranked_index(db: &Connection, filters: &Conditions, model: &Model) -> rusqlite::Result<bool> {
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM native_message_embeddings e
+        JOIN messages m ON {EMBEDDING_MESSAGE} WHERE e.model_id=? {})", filters.and_sql());
+    let id = Sql::Text(model.id().to_owned());
+    db.query_row(&sql, params_from_iter([&id].into_iter().chain(&filters.values)), |row| row.get(0))
+}
+
+fn ranked_sql_error(error: rusqlite::Error) -> StoreError {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
+        bad("Ranked search exceeded the query budget; narrow the time window or conversation.")
+    } else {
+        error.into()
+    }
+}
+
+fn keyword_candidates(db: &Connection, filters: &Conditions, term: &str) -> rusqlite::Result<Vec<i64>> {
+    let mut filters = filters.clone();
+    filters.push("m.text LIKE ? ESCAPE '\\'", like(term));
+    let mut ids = Vec::new();
+    if term.chars().take(3).count() == 3 && !term.contains('\0') {
+        let sql = format!("SELECT m.rowid FROM native_message_fts
+            JOIN native_message_embeddings e ON e.index_id=native_message_fts.rowid
+            JOIN messages m ON {EMBEDDING_MESSAGE}
+            WHERE native_message_fts MATCH ? {}
+            ORDER BY bm25(native_message_fts),m.timestamp DESC,m.rowid DESC LIMIT ?", filters.and_sql());
+        let phrase = Sql::Text(format!("\"{}\"", term.replace('"', "\"\"")));
+        let limit = Sql::Integer(RANKED_CANDIDATES as i64);
+        let mut stmt = db.prepare(&sql)?;
+        ids = stmt.query_map(params_from_iter([&phrase].into_iter().chain(&filters.values).chain([&limit])),
+            |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        // Unprocessed history and invalidated texts still participate in keyword recall.
+        filters.clauses.push(format!("NOT EXISTS (SELECT 1 FROM native_message_embeddings e
+            WHERE {EMBEDDING_MESSAGE} AND e.content_hash IS NOT NULL)"));
+    }
+    if ids.len() < RANKED_CANDIDATES {
+        let sql = format!("SELECT m.rowid FROM messages m {} ORDER BY m.timestamp DESC,m.rowid DESC LIMIT ?",
+            filters.sql());
+        filters.values.push(Sql::Integer((RANKED_CANDIDATES - ids.len()) as i64));
+        let mut stmt = db.prepare(&sql)?;
+        for row in stmt.query_map(params_from_iter(&filters.values), |row| row.get(0))? {
+            ids.push(row?);
+        }
+    }
+    Ok(ids)
+}
+
+#[derive(PartialEq)]
+struct VectorHit {
+    score: f64,
+    timestamp: i64,
+    rowid: i64,
+}
+
+impl Eq for VectorHit {}
+
+impl Ord for VectorHit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score.total_cmp(&other.score)
+            .then(self.timestamp.cmp(&other.timestamp))
+            .then(self.rowid.cmp(&other.rowid))
+    }
+}
+
+impl PartialOrd for VectorHit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+}
+
+fn vector_candidates(
+    db: &Connection, filters: &Conditions, model: &Model, query: &[u8], deadline: Instant,
+) -> rusqlite::Result<Vec<i64>> {
+    // shortcut: exact cosine scans scoped vectors under the search deadline, use a vector index if large archives hit it routinely.
+    let sql = format!("SELECT m.rowid,m.timestamp,e.vector FROM native_message_embeddings e
+        JOIN messages m ON {EMBEDDING_MESSAGE} WHERE e.model_id=? AND length(e.vector)=? {}",
+        filters.and_sql());
+    let id = Sql::Text(model.id().to_owned());
+    let dimensions = Sql::Integer(model.dimensions() as i64);
+    let mut stmt = db.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter([&id, &dimensions].into_iter().chain(&filters.values)))?;
+    let mut top: BinaryHeap<Reverse<VectorHit>> = BinaryHeap::with_capacity(RANKED_CANDIDATES);
+    while let Some(row) = rows.next()? {
+        if Instant::now() >= deadline {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT), None));
+        }
+        let bytes = row.get_ref(2)?.as_blob().map_err(|error| rusqlite::Error::FromSqlConversionFailure(
+            2, rusqlite::types::Type::Blob, Box::new(error)))?;
+        let Some(score) = message_index::cosine(query, bytes).filter(|&score| score > 0.0) else { continue };
+        let hit = Reverse(VectorHit { score, timestamp: row.get(1)?, rowid: row.get(0)? });
+        if top.len() < RANKED_CANDIDATES {
+            top.push(hit);
+        } else if let Some(mut smallest) = top.peek_mut() && hit < *smallest {
+            *smallest = hit;
+        }
+    }
+    Ok(top.into_sorted_vec().into_iter().map(|Reverse(hit)| hit.rowid).collect())
+}
+
+fn rrf(keyword: &[i64], semantic: &[i64]) -> Vec<i64> {
+    let mut scores = HashMap::new();
+    for (lane, candidates) in [keyword, semantic].into_iter().enumerate() {
+        for (rank, &id) in candidates.iter().enumerate() {
+            let entry = scores.entry(id).or_insert((0.0_f64, usize::MAX));
+            entry.0 += 1.0 / (60.0 + (rank + 1) as f64);
+            if lane == 0 { entry.1 = rank; }
+        }
+    }
+    let mut ranked: Vec<_> = scores.into_iter().collect();
+    ranked.sort_unstable_by(|(a_id, (a_score, a_keyword)), (b_id, (b_score, b_keyword))| {
+        b_score.total_cmp(a_score).then(a_keyword.cmp(b_keyword)).then(a_id.cmp(b_id))
+    });
+    ranked.into_iter().map(|(id, _)| id).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn reciprocal_rank_fusion_deduplicates_and_prefers_overlap() {
+    assert_eq!(rrf(&[1, 2, 3], &[4, 2, 1]), vec![1, 2, 4, 3]);
+    assert_eq!(rrf(&[1, 2], &[3, 2]), vec![2, 1, 3]);
+    assert_eq!(rrf(&[], &[3, 2]), vec![3, 2]);
 }
 
 fn has_fts(db: &Connection) -> rusqlite::Result<bool> {

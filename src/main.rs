@@ -107,7 +107,7 @@ const USAGE: &str = "Usage:
   local-message-hub-rs desktop-supervise --snapshot <index.sqlite3> --grants <private-plugins.json> (Linux, macOS or Windows)
   local-message-hub-rs desktop-supervise --live <native-directory> --grants <private-plugins.json> (Linux, macOS or Windows; ordinary archive)
   local-message-hub-rs desktop-supervise --media-bundle <private-directory> --grants <private-plugins.json> (Linux only)
-  local-message-hub-rs mcp (--snapshot <index.sqlite3> | --live <native-directory> [--wechat-config <path>] [--qq-config <path>] [--wecom-config <path>]) --grants <plugins.json> --plugin-id <id>
+  local-message-hub-rs mcp (--snapshot <index.sqlite3> | --live <native-directory> [--wechat-config <path>] [--qq-config <path>] [--wecom-config <path>] [--embedding-model <word2vec.txt>]) --grants <plugins.json> --plugin-id <id>
 The MCP launcher supplies its tool plugin token through LMH_PLUGIN_TOKEN.";
 
 fn invalid(message: &str) -> io::Error {
@@ -131,6 +131,7 @@ struct Config {
     wechat_config: Option<PathBuf>,
     qq_config: Option<PathBuf>,
     wecom_config: Option<PathBuf>,
+    embedding_model: Option<PathBuf>,
     webui_dir: Option<PathBuf>,
 }
 
@@ -148,6 +149,7 @@ fn parse(mode: Mode, mut args: impl Iterator<Item = OsString>) -> io::Result<Con
     let mut wechat_config = None;
     let mut qq_config = None;
     let mut wecom_config = None;
+    let mut embedding_model = None;
     let mut webui_dir = None;
     while let Some(key) = args.next() {
         let value = args.next().ok_or_else(|| invalid(USAGE))?;
@@ -175,6 +177,9 @@ fn parse(mode: Mode, mut args: impl Iterator<Item = OsString>) -> io::Result<Con
             }
             Some("--wecom-config") if matches!(mode, Mode::Http | Mode::Mcp) && wecom_config.is_none() => {
                 wecom_config = Some(PathBuf::from(value));
+            }
+            Some("--embedding-model") if mode == Mode::Mcp && embedding_model.is_none() => {
+                embedding_model = Some(PathBuf::from(value));
             }
             Some("--webui-dir") if mode == Mode::Http && webui_dir.is_none() => {
                 webui_dir = Some(PathBuf::from(value));
@@ -208,6 +213,9 @@ fn parse(mode: Mode, mut args: impl Iterator<Item = OsString>) -> io::Result<Con
     if wecom_config.is_some() && !matches!(&archive, Some(ArchiveConfig::Live(_))) {
         return Err(invalid(USAGE));
     }
+    if embedding_model.is_some() && !matches!(&archive, Some(ArchiveConfig::Live(_))) {
+        return Err(invalid(USAGE));
+    }
     if webui_dir.is_some() && !matches!(&archive, Some(ArchiveConfig::Live(_))) {
         return Err(invalid(USAGE));
     }
@@ -220,6 +228,7 @@ fn parse(mode: Mode, mut args: impl Iterator<Item = OsString>) -> io::Result<Con
         wechat_config,
         qq_config,
         wecom_config,
+        embedding_model,
         webui_dir,
     })
 }
@@ -1157,6 +1166,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
                             wechat_config: config.wechat_config,
                             qq_config: config.qq_config,
                             wecom_config: config.wecom_config,
+                            embedding_model: config.embedding_model,
                         };
                         mcp::serve_live_read_with_sync(io::stdin().lock(), io::stdout().lock(), events, store, plugin, sync_config)?;
                     }

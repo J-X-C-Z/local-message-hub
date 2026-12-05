@@ -1,5 +1,6 @@
 use crate::{
     events::EventStore,
+    message_index::{self, Embeddings, Scope},
     plugins::AccountScope,
     qq_local_sync::QQLocalSyncer,
     wechat_local_sync::WeChatLocalSyncer,
@@ -27,6 +28,7 @@ pub struct LiveSyncConfig {
     pub wechat_config: Option<PathBuf>,
     pub qq_config: Option<PathBuf>,
     pub wecom_config: Option<PathBuf>,
+    pub embedding_model: Option<PathBuf>,
 }
 
 impl LiveSyncConfig {
@@ -113,7 +115,7 @@ pub(crate) fn definition(annotated: bool, scope: Option<&AccountScope>) -> Value
     };
     let mut tool = json!({
         "name": SYNC_TOOL,
-        "description": "Trigger incremental local sync for configured platforms and return sync counts, cursors, and errors.",
+        "description": "Trigger incremental local sync for configured platforms, including message indexing when a local model is available.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -223,8 +225,11 @@ fn sync_one(
     events: &EventStore,
     scope: Option<&AccountScope>,
 ) -> Value {
-    let live_dir = events.path();
-    let base = live_dir.parent().unwrap_or(live_dir);
+    // The native directory accepts only SQLite files. Share the sibling state with the CLI and background sync.
+    let Some(base) = events.path().parent().and_then(Path::parent) else {
+        return json!({"platform":platform,"status":"error","created":0,"revised":0,"unchanged":0,
+            "error":"native archive has no parent for sync state"});
+    };
     let _guard = match acquire_platform_lock(base, platform) {
         Ok(g) => g,
         Err(SyncLockError::Busy) => {
@@ -262,9 +267,10 @@ fn sync_one(
         _ => unreachable!(),
     };
 
+    let account = scope.map(|scope| scope.account_id.as_str());
     let result = match platform {
         "wechat" => WeChatLocalSyncer::new(cfg_path.to_path_buf(), cache_dir, state_path.clone())
-            .and_then(|mut s| s.sync_once(events))
+            .and_then(|mut s| s.sync_once_for(events, account))
             .map(|st| {
                 (
                     st.account,
@@ -276,7 +282,7 @@ fn sync_one(
                 )
             }),
         "qq" => QQLocalSyncer::new(cfg_path.to_path_buf(), cache_dir, state_path.clone())
-            .and_then(|mut s| s.sync_once(events))
+            .and_then(|mut s| s.sync_once_for(events, account))
             .map(|st| {
                 (
                     st.account_id,
@@ -288,25 +294,13 @@ fn sync_one(
                 )
             }),
         "wecom" => WeComLocalSyncer::new(cfg_path.to_path_buf(), cache_dir, state_path.clone())
-            .and_then(|mut s| s.sync_once(events))
+            .and_then(|mut s| s.sync_once_for(events, account))
             .map(|st| (st.account_id, st.created, st.revised, st.unchanged, None, None)),
         _ => unreachable!(),
     };
 
     match result {
         Ok((account_id, created, revised, unchanged, checked, changed)) => {
-            if let Some(scope) = scope {
-                if account_id != scope.account_id {
-                    return json!({
-                        "platform": platform,
-                        "status": "error",
-                        "created": 0,
-                        "revised": 0,
-                        "unchanged": 0,
-                        "error": "configured source account does not match granted scope"
-                    });
-                }
-            }
             let (latest_timestamp, cursor) = read_cursor_summary(&state_path, platform);
             let mut item = json!({
                 "platform": platform,
@@ -343,6 +337,8 @@ pub(crate) fn call(
     events: &EventStore,
     config: &LiveSyncConfig,
     scope: Option<&AccountScope>,
+    embeddings: &Embeddings,
+    can_read_messages: bool,
 ) -> Result<Value, &'static str> {
     let platforms = parse_platform(args, scope)?;
     if events.verify().is_err() {
@@ -354,6 +350,16 @@ pub(crate) fn call(
     let mut total_revised: usize = 0;
     let mut total_unchanged: usize = 0;
     let mut total_errors: usize = 0;
+    let mut index_status = embeddings.status_value();
+    let index_ready = embeddings.model().is_some()
+        && platforms.iter().any(|platform| config.config_for(platform).is_some());
+    let index_ready = index_ready && match message_index::prepare(events) {
+        Ok(()) => true,
+        Err(_) => {
+            index_status["status"] = json!("index_error");
+            false
+        }
+    };
 
     if platforms.is_empty() {
         if let Some(scope) = scope {
@@ -368,7 +374,7 @@ pub(crate) fn call(
         }
     } else {
         for platform in platforms {
-            let item = match config.config_for(platform) {
+            let mut item = match config.config_for(platform) {
                 Some(cfg_path) => sync_one(platform, cfg_path, events, scope),
                 None => json!({
                     "platform": platform,
@@ -385,6 +391,15 @@ pub(crate) fn call(
             if item["status"] == "error" {
                 total_errors += 1;
             }
+            if index_ready && item["status"] == "ok" {
+                let index_scope = Scope { platform: Some(platform), account_id: item["account_id"].as_str() };
+                let mut status = message_index::build(events, embeddings, index_scope, message_index::MAX_BATCH, true)
+                    .unwrap_or_else(|_| json!({"status":"index_error"}));
+                if !can_read_messages && let Some(fields) = status.as_object_mut() {
+                    fields.retain(|key, _| matches!(key.as_str(), "status" | "model_id"));
+                }
+                item["message_index"] = status;
+            }
             items.push(item);
         }
     }
@@ -398,6 +413,7 @@ pub(crate) fn call(
     Ok(json!({
         "archive_checkpoint": checkpoint,
         "synced_at": synced_at,
+        "message_index": index_status,
         "totals": {
             "created": total_created,
             "revised": total_revised,
@@ -449,7 +465,7 @@ mod tests {
         let live_dir = dir.path().join("live");
         fs::create_dir(&live_dir).unwrap();
         let events = EventStore::init(&live_dir).unwrap();
-        let out = call(&Map::new(), &events, &LiveSyncConfig::default(), None).unwrap();
+        let out = call(&Map::new(), &events, &LiveSyncConfig::default(), None, &Embeddings::Missing, true).unwrap();
         assert_eq!(out["totals"]["errors"], 0);
         assert_eq!(out["items"].as_array().unwrap().len(), 3);
         assert_eq!(out["items"][0]["status"], "unconfigured");
@@ -460,7 +476,7 @@ mod tests {
         };
         let mut args = Map::new();
         args.insert("platform".into(), json!("wechat"));
-        let err_out = call(&args, &events, &cfg, None).unwrap();
+        let err_out = call(&args, &events, &cfg, None, &Embeddings::Missing, true).unwrap();
         assert_eq!(err_out["totals"]["errors"], 1);
         assert_eq!(err_out["items"][0]["status"], "error");
         assert!(err_out["items"][0]["error"].as_str().unwrap().contains("read wechat config"));

@@ -92,10 +92,17 @@ impl WeComLocalSyncer {
     }
 
     pub fn sync_once(&mut self, store: &EventStore) -> Result<WeComSyncStats, String> {
+        self.sync_once_for(store, None)
+    }
+
+    pub(crate) fn sync_once_for(&mut self, store: &EventStore, expected: Option<&str>) -> Result<WeComSyncStats, String> {
         let raw = fs::read_to_string(&self.config_path)
             .map_err(|e| format!("read wecom config {}: {e}", self.config_path.display()))?;
         let cfg: WeComConfigFile =
             serde_json::from_str(&raw).map_err(|e| format!("parse wecom config: {e}"))?;
+        if expected.is_some_and(|account| account != cfg.user_slot_id) {
+            return Err("configured source account does not match granted scope".into());
+        }
         let key_bytes = hex::decode(cfg.key_hex.trim())
             .map_err(|e| format!("invalid wecom key_hex: {e}"))?;
         let key16: [u8; 16] = key_bytes

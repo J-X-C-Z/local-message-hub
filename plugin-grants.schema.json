@@ -65,6 +65,7 @@
                 "mcp.prompts.read",
                 "mcp.incoming.read",
                 "mcp.conversation_note.write",
+                "mcp.sync.run",
                 "legacy.http.read",
                 "legacy.search.read",
                 "analytics.annual.read",
@@ -341,7 +342,8 @@
                         "enum": [
                           "messages.read",
                           "mcp.sources.read",
-                          "mcp.prompts.read"
+                          "mcp.prompts.read",
+                          "mcp.sync.run"
                         ]
                       },
                       "anyOf": [
@@ -353,6 +355,11 @@
                         {
                           "contains": {
                             "const": "mcp.sources.read"
+                          }
+                        },
+                        {
+                          "contains": {
+                            "const": "mcp.sync.run"
                           }
                         }
                       ]
@@ -380,6 +387,24 @@
                       }
                     }
                   }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "permissions": {
+                  "contains": {
+                    "const": "mcp.sync.run"
+                  }
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "kind": {
+                  "enum": ["tool", "scoped-tool"]
                 }
               }
             }

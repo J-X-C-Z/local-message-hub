@@ -103,10 +103,17 @@ impl WeChatLocalSyncer {
     }
 
     pub fn sync_once(&mut self, store: &EventStore) -> Result<SyncStats, String> {
+        self.sync_once_for(store, None)
+    }
+
+    pub(crate) fn sync_once_for(&mut self, store: &EventStore, expected: Option<&str>) -> Result<SyncStats, String> {
         let cfg_raw = fs::read_to_string(&self.config_path)
             .map_err(|e| format!("read wechat config {}: {e}", self.config_path.display()))?;
         let cfg: WeChatConfigFile =
             serde_json::from_str(&cfg_raw).map_err(|e| format!("parse wechat config: {e}"))?;
+        if expected.is_some_and(|account| account != cfg.account) {
+            return Err("configured source account does not match granted scope".into());
+        }
 
         if self.state.account != cfg.account {
             self.state = SyncState {
