@@ -563,6 +563,9 @@ an out-of-vocabulary query, or a detached snapshot also uses keyword search,
 with its own status. Unit and stdio integration tests use synthetic local
 weights and run with `cargo test --offline --locked`.
 
+The Windows production model, index build and tailnet HTTP MCP bridge are
+documented in [LOCAL-INDEX-OPS.md](LOCAL-INDEX-OPS.md).
+
 ### Bounded live MCP incoming notifications (rebuild-011)
 
 Launch `mcp --live <private-native-directory> --grants <grants.json>
