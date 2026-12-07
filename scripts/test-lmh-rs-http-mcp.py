@@ -2,6 +2,7 @@ import base64
 import http.client
 import importlib.util
 import json
+import os
 import tempfile
 import threading
 import time
@@ -24,6 +25,8 @@ PNG_1X1 = bytes.fromhex(
 class BridgeMediaTests(unittest.TestCase):
     def setUp(self):
         BRIDGE.MEDIA_LINKS.clear()
+        BRIDGE.QQ_PIC_INDEX.clear()
+        BRIDGE.QQ_PIC_AT = 0
 
     def test_enriches_image_result_with_inline_content_and_expiring_link(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -69,6 +72,39 @@ class BridgeMediaTests(unittest.TestCase):
         self.assertTrue(BRIDGE._allowed_remote_url("https://gchat.qpic.cn/x.png"))
         self.assertFalse(BRIDGE._allowed_remote_url("http://127.0.0.1/x.jpg"))
         self.assertFalse(BRIDGE._allowed_remote_url("https://example.com/x.jpg"))
+
+    def test_qq_filename_resolves_against_local_pic_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cached = Path(directory) / "2026-12" / "Ori" / "0abcDEF123.png"
+            cached.parent.mkdir(parents=True)
+            cached.write_bytes(PNG_1X1)
+            previous = os.environ.get("LMH_QQ_PIC_ROOTS")
+            os.environ["LMH_QQ_PIC_ROOTS"] = directory
+            try:
+                item = {
+                    "platform": "qq",
+                    "id": "qq:hash:123",
+                    "type": "image",
+                    "media_url": "0ABCDEF123.PNG",
+                    "media": {"kind": "image", "inline": False},
+                }
+                value = {"items": [item]}
+                result = {
+                    "content": [{"type": "text", "text": json.dumps(value)}],
+                    "structuredContent": value,
+                    "isError": False,
+                }
+                BRIDGE.enrich_media_result(result, "https://hub.example", 60)
+            finally:
+                if previous is None:
+                    os.environ.pop("LMH_QQ_PIC_ROOTS", None)
+                else:
+                    os.environ["LMH_QQ_PIC_ROOTS"] = previous
+                BRIDGE.QQ_PIC_INDEX.clear()
+                BRIDGE.QQ_PIC_AT = 0
+            self.assertEqual(item["media"]["inline"], True)
+            self.assertIn("download_url", item["media"])
+            self.assertTrue(any(block["type"] == "image" for block in result["content"]))
 
     def test_http_tool_call_and_download_url_round_trip(self):
         class FakeBridge:

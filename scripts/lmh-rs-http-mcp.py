@@ -32,6 +32,9 @@ MAX_INLINE_MEDIA = 2 * 1024 * 1024
 REMOTE_MEDIA_HOSTS = ("qpic.cn", "qq.com", "weixin.qq.com", "wecom.qq.com", "qlogo.cn")
 MEDIA_LINKS: dict[str, dict] = {}
 MEDIA_LOCK = threading.Lock()
+QQ_PIC_INDEX: dict[str, Path] = {}
+QQ_PIC_AT = 0.0
+QQ_PIC_LOCK = threading.Lock()
 
 
 def _sniff_image(data: bytes) -> tuple[str, str] | None:
@@ -69,6 +72,57 @@ def _local_media_path(item: dict) -> Path | None:
         except OSError:
             continue
         if path.is_absolute() and stat.S_ISREG(info.st_mode):
+            return path
+    return None
+
+
+def _qq_pic_roots() -> list[Path]:
+    configured = os.environ.get("LMH_QQ_PIC_ROOTS")
+    if configured:
+        return [Path(value) for value in configured.split(os.pathsep) if value]
+    base = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Documents" / "Tencent Files"
+    try:
+        roots = [base / "nt_qq" / "nt_data" / "Pic"]
+        roots.extend(base.glob("*/nt_qq/nt_data/Pic"))
+        return [path for path in roots if path.is_dir()]
+    except OSError:
+        return []
+
+
+def _refresh_qq_pic_index() -> None:
+    global QQ_PIC_AT
+    now = time.time()
+    if now - QQ_PIC_AT < 60:
+        return
+    index: dict[str, Path] = {}
+    for root in _qq_pic_roots():
+        try:
+            for directory, _, files in os.walk(root):
+                for name in files:
+                    index.setdefault(name.lower(), Path(directory) / name)
+        except OSError:
+            continue
+    QQ_PIC_INDEX.clear()
+    QQ_PIC_INDEX.update(index)
+    QQ_PIC_AT = now
+
+
+def _qq_pic_path(item: dict) -> Path | None:
+    if item.get("platform") != "qq" or item.get("type") not in ("image", "sticker"):
+        return None
+    extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
+    for candidate in (item.get("media_url"), extra.get("local_path")):
+        if not isinstance(candidate, str) or not candidate.strip():
+            continue
+        name = Path(candidate.strip()).name
+        if name != candidate.strip() or Path(name).suffix.lower() not in (
+            ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"
+        ):
+            continue
+        with QQ_PIC_LOCK:
+            _refresh_qq_pic_index()
+            path = QQ_PIC_INDEX.get(name.lower())
+        if path is not None and path.is_file():
             return path
     return None
 
@@ -195,7 +249,7 @@ def enrich_media_result(result: dict, public_origin: str, ttl: int) -> None:
             continue
         info = item.get("media") if isinstance(item.get("media"), dict) else {}
         message_id = str(item.get("id") or "")
-        local = _local_media_path(item)
+        local = _local_media_path(item) or _qq_pic_path(item)
         remote = None if local else _remote_media_url(item)
         if local is not None:
             token, expires = issue_media_link("path", str(local), ttl)
