@@ -95,3 +95,25 @@ URL on a known `qpic.cn`/`qq.com` host, the bridge may fetch up to two such
 images per result for inline display and proxies the same URL through the
 expiring link. Archive text is never used as a URL, and non-CDN hosts are
 rejected.
+
+## Historical media coverage
+
+QQ rows whose `media_url`/filename is a 32-hex image name now fall back to
+`https://gchat.qpic.cn/gchatpic_new/0/0-0-<MD5>/0` when the local
+`nt_data/Pic` copy is gone. New QQ syncs store that CDN locator in
+`media_url`/`extra.cdn_url`. On the 2026-12-07 archive this made 522/1519 QQ
+images readable (34.4%); the remainder return CDN 404 or have no local cache.
+
+WeChat 4.x message payloads are zstd-compressed; the sync now decodes both
+zstd and legacy zlib. `scripts/backfill-media-locators.py` backfills image
+md5/aeskey/length metadata from the decrypted cache into historical rows.
+V2 `.dat` files are AES-128-ECB containers; pass the account image key as
+`--wechat-image-key` or `LMH_WECHAT_IMAGE_KEY` (16 bytes or 32 hex chars) to
+enable local decode. Without that key the bridge still exposes metadata and
+download links but cannot read cached WeChat images. On the current host the
+key was not recoverable from a running `Weixin.exe`, so WeChat image coverage
+remains 0/237.
+
+Resolved local/CDN locators are cached in
+`.data/media-resolution.sqlite3` so repeated MCP calls do not re-scan the QQ
+Pic cache or re-decode WeChat containers.
