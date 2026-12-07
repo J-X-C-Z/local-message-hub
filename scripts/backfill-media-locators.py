@@ -84,10 +84,11 @@ def main() -> None:
             if len(parts) != 4 or parts[0] != "wx":
                 continue
             _, conv, db_file, local_id = parts
-            table = tables.get(db_file.replace("message__", ""), {}).get(conv)
+            cache_name = f"message__{db_file}"
+            table = tables.get(cache_name, {}).get(conv)
             if not table:
                 continue
-            cache = args.wechat_cache / db_file
+            cache = args.wechat_cache / cache_name
             with sqlite3.connect(f"file:{cache}?mode=ro", uri=True) as source:
                 row = source.execute(
                     f'SELECT message_content FROM "{table}" WHERE local_id=?', (int(local_id),)
