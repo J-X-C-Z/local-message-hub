@@ -732,7 +732,7 @@ fn call_live(id: Value, params: Option<&Value>, events: &EventStore,
     let response = if note { mcp_metadata::call(args,events,scope) }
         else { mcp_incoming::call(args,events,plugin,scope) };
     match response {
-        Ok(value) => tool_result(id,value,structured),
+        Ok(value) => tool_result(id,value,structured,false),
         Err(message) => tool_error(id,message),
     }
 }
@@ -775,7 +775,7 @@ fn call(
                 if let Some((_, _, embeddings)) = live {
                     value["message_index"] = embeddings.status_value();
                 }
-                tool_result(id,value,structured)
+                tool_result(id,value,structured,false)
             }
             None => tool_error(id,"Local query failed."),
         };
@@ -786,7 +786,7 @@ fn call(
         };
         let reads = plugin.permissions.contains(&Permission::Messages);
         return match mcp_sync::call(&args, events, sync_config, scope, embeddings, reads) {
-            Ok(value) => tool_result(id, value, structured),
+            Ok(value) => tool_result(id, value, structured, false),
             Err(message) => tool_error(id, message),
         };
     }
@@ -815,7 +815,7 @@ fn call(
         };
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(message_index::DEFAULT_BATCH);
         return match message_index::build(events, embeddings, selection, limit, false) {
-            Ok(value) => tool_result(id, value, structured),
+            Ok(value) => tool_result(id, value, structured, false),
             Err(message) => tool_error(id, message),
         };
     }
@@ -845,7 +845,7 @@ fn call(
         if let Some(scope) = scope {
             mcp_scoped::redact_page(&mut value, scope);
         }
-        return tool_result(id, value, structured);
+        return tool_result(id, value, structured, scope.is_none());
     }
     let mode = match args.get("mode").and_then(Value::as_str) {
         Some("semantic") => Some(RankedSearch::Semantic),
@@ -879,10 +879,17 @@ fn call(
         return tool_error(id, "Archive is no longer available.");
     }
     if let Some(scope) = scope { mcp_scoped::redact_page(&mut value,scope); }
-    tool_result(id,value,structured)
+    let with_images = scope.is_none()
+        && matches!(tool, Tool::Messages | Tool::RecentMessages | Tool::Search);
+    tool_result(id,value,structured,with_images)
 }
 
-fn tool_result(id: Value, mut value: Value, structured: bool) -> Value {
+fn tool_result(id: Value, mut value: Value, structured: bool, images: bool) -> Value {
+    let images = if images {
+        crate::mcp_media::attach_images(&mut value)
+    } else {
+        Vec::new()
+    };
     bounded_content(&mut value);
     let Ok(text) = serde_json::to_string(&value) else {
         return tool_error(id, "Local query failed.");
@@ -897,6 +904,13 @@ fn tool_result(id: Value, mut value: Value, structured: bool) -> Value {
     // same wire objects rather than reserializing either through json!'s Value serializer.
     let mut response = json!({"content":[{"type":"text","text":null}],"isError":false});
     response["content"][0]["text"] = Value::String(text);
+    for image in images {
+        let content = response["content"]
+            .as_array_mut()
+            .expect("tool content is an array");
+        content.push(json!({"type":"text","text":image.label}));
+        content.push(json!({"type":"image","data":image.data,"mimeType":image.mime_type}));
+    }
     if structured {
         response["structuredContent"] = value;
     }

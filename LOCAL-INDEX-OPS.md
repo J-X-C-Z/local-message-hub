@@ -71,3 +71,27 @@ The current Windows task is `LocalMessageHubHttpMcp`. The full native HTTP
 server is started by `LocalMessageHub-RustLive`; keep that task and do not
 also enable the older `LocalMessageHubRs` action, which starts the same
 executable without the WebUI and source configurations.
+
+## Images in MCP tool results
+
+Unscoped message tools now append standard MCP content blocks
+(`{"type":"image","data":...,"mimeType":...}`) for local `image`, `sticker`
+and `emoji` rows. Files up to 240 KiB are sent unchanged; larger files are
+downscaled and re-encoded as JPEG, with at most three inline images per page
+and a 720 KiB total raw-image budget. The text/structured result also carries
+`media.inline`, `media.mime_type`, `media.size` and `media.compressed` so a
+client can tell whether an image was attached or skipped.
+
+The HTTP bridge adds `media.download_url` to each image item. It is an
+unguessable, short-lived capability URL served by `GET /media/<token>`
+(default TTL 900 seconds). Configure `--public-origin` (or
+`LMH_RS_PUBLIC_ORIGIN`) and `--media-ttl` (or `LMH_RS_MEDIA_TTL`) for the
+deployment origin. The reverse proxy in front of `hub.jxcz.top` must forward
+`/media/` to the bridge as well as `POST /mcp`; `/mcp/media/` is also
+accepted. Tokens and source paths are not written to the bridge log.
+
+If a local file is unavailable but the row carries an HTTP(S) WeChat/QQ CDN
+URL on a known `qpic.cn`/`qq.com` host, the bridge may fetch up to two such
+images per result for inline display and proxies the same URL through the
+expiring link. Archive text is never used as a URL, and non-CDN hosts are
+rejected.

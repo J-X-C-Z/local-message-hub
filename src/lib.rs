@@ -7,6 +7,7 @@ pub mod host;
 pub mod live_http;
 mod message_index;
 pub mod mcp;
+mod mcp_media;
 #[cfg(target_os="linux")]
 pub mod mcp_http;
 mod mcp_scoped;

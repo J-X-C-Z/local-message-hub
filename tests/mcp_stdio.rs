@@ -1,4 +1,5 @@
 use local_message_hub_rs::plugins::generate_token;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
@@ -149,6 +150,96 @@ impl Drop for Proc {
 
 fn structured(value: &Value) -> &Value {
     &value["result"]["structuredContent"]
+}
+
+fn insert_image(fixture: &Fixture, id: &str, path: &std::path::Path) {
+    let conn = Connection::open(&fixture.archive).unwrap();
+    conn.execute(
+        "INSERT INTO messages(platform,account_id,id,conversation_id,timestamp,type,text,media_url,file_name,raw_type)
+         VALUES('wechat','owner',?,'room',500,'image','[图片]',?,'image.png','3')",
+        rusqlite::params![id, format!("file://{}", path.display())],
+    ).unwrap();
+    conn.close().unwrap();
+}
+
+fn large_png() -> Vec<u8> {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+    let mut image = RgbImage::new(1400, 1400);
+    let mut seed = 0x1234_5678_u32;
+    for pixel in image.pixels_mut() {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        *pixel = Rgb([seed as u8, (seed >> 8) as u8, (seed >> 16) as u8]);
+    }
+    let mut out = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image)
+        .write_to(&mut out, ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
+
+#[test]
+fn mcp_message_tools_return_image_content_and_compress_oversized_images() {
+    const PNG_1X1: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
+        b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+        0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, b'I', b'D', b'A', b'T', 0x78,
+        0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, b'B', 0x00,
+        0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+    ];
+    let fixture = Fixture::new();
+    let small = fixture.dir.path().join("small.png");
+    fs::write(&small, PNG_1X1).unwrap();
+    insert_image(&fixture, "image-small", &small);
+    let large = fixture.dir.path().join("large.png");
+    let large_bytes = large_png();
+    assert!(large_bytes.len() > 240 * 1024);
+    fs::write(&large, &large_bytes).unwrap();
+    insert_image(&fixture, "image-large", &large);
+
+    let mut child = Proc::new(fixture.command(TOOL, &fixture.token));
+    child.initialize("2025-11-25");
+    let response = child.call(
+        2,
+        "list_messages",
+        json!({"platform":"wechat","account_id":"owner","conversation_id":"room","type":"image"}),
+    );
+    assert_eq!(response["result"]["isError"], false);
+    let items = structured(&response)["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let image_blocks: Vec<&Value> = response["result"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|block| block["type"] == "image")
+        .collect();
+    assert_eq!(image_blocks.len(), 2);
+    let small_block = image_blocks
+        .iter()
+        .find(|block| block["mimeType"] == "image/png")
+        .unwrap();
+    assert_eq!(
+        STANDARD.decode(small_block["data"].as_str().unwrap()).unwrap(),
+        PNG_1X1
+    );
+    let large_item = items
+        .iter()
+        .find(|item| item["id"] == "image-large")
+        .unwrap();
+    assert_eq!(large_item["media"]["compressed"], true);
+    assert_eq!(large_item["media"]["mime_type"], "image/jpeg");
+    assert_eq!(large_item["media"]["inline"], true);
+    let jpeg_block = image_blocks
+        .iter()
+        .find(|block| block["mimeType"] == "image/jpeg")
+        .unwrap();
+    let jpeg = STANDARD.decode(jpeg_block["data"].as_str().unwrap()).unwrap();
+    assert!(jpeg.starts_with(&[0xff, 0xd8, 0xff]));
+    assert!(jpeg.len() <= 240 * 1024);
+    child.send(json!({"jsonrpc":"2.0","method":"exit"}));
+    assert!(child.wait().success());
 }
 
 #[test]

@@ -26,6 +26,7 @@ url = "=2.5.8"
 # Deflate backend for the limited ZIP preview; no encryption/other codecs.
 flate2 = "=1.1.11"
 crc32fast = "=1.5.5"
+image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 
 tempfile = "=3.27.0"

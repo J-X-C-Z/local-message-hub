@@ -7,20 +7,230 @@ including ``index_messages`` and hybrid ``search_messages``.
 """
 
 import argparse
+import base64
 import hmac
 import json
 import logging
 import os
 import queue
+import secrets
+import stat
 import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import Request, url2pathname, urlopen
 
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_BODY = 1024 * 1024
+MAX_MEDIA_LINKS = 512
+MAX_SERVED_MEDIA = 32 * 1024 * 1024
+MAX_INLINE_MEDIA = 2 * 1024 * 1024
+REMOTE_MEDIA_HOSTS = ("qpic.cn", "qq.com", "weixin.qq.com", "wecom.qq.com", "qlogo.cn")
+MEDIA_LINKS: dict[str, dict] = {}
+MEDIA_LOCK = threading.Lock()
+
+
+def _sniff_image(data: bytes) -> tuple[str, str] | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", "jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif", "gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    if data.startswith(b"BM"):
+        return "image/bmp", "bmp"
+    return None
+
+
+def _local_media_path(item: dict) -> Path | None:
+    extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
+    candidates = [item.get("media_url"), extra.get("local_path"), extra.get("path")]
+    for candidate in candidates:
+        if not isinstance(candidate, str) or not candidate.strip():
+            continue
+        value = candidate.strip()
+        if value.startswith("file://"):
+            try:
+                path = Path(url2pathname(urlsplit(value).path))
+            except ValueError:
+                continue
+        elif "://" in value or value.startswith("data:"):
+            continue
+        else:
+            path = Path(value)
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        if path.is_absolute() and stat.S_ISREG(info.st_mode):
+            return path
+    return None
+
+
+def _remote_media_url(item: dict) -> str | None:
+    extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
+    for candidate in (item.get("media_url"), extra.get("url")):
+        if not isinstance(candidate, str):
+            continue
+        value = candidate.strip()
+        if not _allowed_remote_url(value):
+            continue
+        return value
+    return None
+
+
+def _allowed_remote_url(value: str) -> bool:
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower().rstrip(".")
+    return any(host == suffix or host.endswith("." + suffix) for suffix in REMOTE_MEDIA_HOSTS)
+
+
+def _fetch_remote_image(value: str, limit: int = MAX_INLINE_MEDIA) -> tuple[bytes, str] | None:
+    if not _allowed_remote_url(value):
+        return None
+    request = Request(value, headers={"User-Agent": "local-message-hub-mcp/1"})
+    try:
+        with urlopen(request, timeout=5) as response:
+            if not _allowed_remote_url(response.geturl()):
+                return None
+            data = response.read(limit + 1)
+    except Exception:
+        return None
+    if len(data) > limit:
+        return None
+    sniffed = _sniff_image(data)
+    return (data, sniffed[0]) if sniffed else None
+
+
+def _read_local_image(path: Path, limit: int = MAX_INLINE_MEDIA) -> tuple[bytes, str] | None:
+    try:
+        if path.stat().st_size > limit:
+            return None
+        data = path.read_bytes()
+    except OSError:
+        return None
+    sniffed = _sniff_image(data)
+    return (data, sniffed[0]) if sniffed else None
+
+
+def _purge_media_links(now: float) -> None:
+    for token, entry in list(MEDIA_LINKS.items()):
+        if entry["expires"] <= now:
+            MEDIA_LINKS.pop(token, None)
+    while len(MEDIA_LINKS) >= MAX_MEDIA_LINKS:
+        MEDIA_LINKS.pop(next(iter(MEDIA_LINKS)), None)
+
+
+def issue_media_link(kind: str, value: str, ttl: int) -> tuple[str, int]:
+    now = time.time()
+    expires = int(now + max(30, ttl))
+    token = secrets.token_urlsafe(24)
+    with MEDIA_LOCK:
+        _purge_media_links(now)
+        MEDIA_LINKS[token] = {"kind": kind, "value": value, "expires": expires}
+    return token, expires
+
+
+def _replace_text_json(result: dict, value: dict) -> None:
+    content = result.get("content")
+    if not isinstance(content, list):
+        return
+    text = json.dumps(value, ensure_ascii=False)
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "text":
+            continue
+        raw = block.get("text")
+        if not isinstance(raw, str):
+            continue
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            block["text"] = text
+            return
+
+
+def enrich_media_result(result: dict, public_origin: str, ttl: int) -> None:
+    if not isinstance(result, dict) or result.get("isError"):
+        return
+    content = result.get("content")
+    if not isinstance(content, list):
+        return
+    structured = result.get("structuredContent")
+    text_only = False
+    if not isinstance(structured, dict):
+        structured = None
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "text":
+                continue
+            try:
+                candidate = json.loads(block.get("text", ""))
+            except (json.JSONDecodeError, AttributeError):
+                continue
+            if isinstance(candidate, dict):
+                structured = candidate
+                text_only = True
+                break
+    if not isinstance(structured, dict):
+        return
+    items = structured.get("items")
+    if not isinstance(items, list):
+        return
+    changed = False
+    remote_fetches = 0
+    for item in items:
+        if not isinstance(item, dict) or item.get("type") not in ("image", "sticker", "emoji"):
+            continue
+        info = item.get("media") if isinstance(item.get("media"), dict) else {}
+        message_id = str(item.get("id") or "")
+        local = _local_media_path(item)
+        remote = None if local else _remote_media_url(item)
+        if local is not None:
+            token, expires = issue_media_link("path", str(local), ttl)
+        elif remote is not None:
+            token, expires = issue_media_link("url", remote, ttl)
+        else:
+            token = expires = None
+        if token is not None:
+            info["download_url"] = f"{public_origin.rstrip('/')}/media/{token}"
+            info["download_expires_at"] = expires
+        if not info.get("inline"):
+            if local is not None:
+                payload = _read_local_image(local)
+            elif remote is not None and remote_fetches < 2:
+                remote_fetches += 1
+                payload = _fetch_remote_image(remote)
+            else:
+                payload = None
+            if payload is not None:
+                data, mime = payload
+                content.append({"type": "text", "text": f"Image for message {message_id}"})
+                content.append({
+                    "type": "image",
+                    "data": base64.b64encode(data).decode("ascii"),
+                    "mimeType": mime,
+                })
+                info["inline"] = True
+                info["mime_type"] = mime
+                info["size"] = len(data)
+        item["media"] = info
+        changed = True
+    if changed:
+        if not text_only:
+            result["structuredContent"] = structured
+        _replace_text_json(result, structured)
 
 
 class RustMcp:
@@ -143,12 +353,15 @@ def initialize_result(message: dict, tools: int) -> dict:
     }
 
 
-def make_handler(bridge: RustMcp, remote_token: str):
+def make_handler(bridge: RustMcp, remote_token: str, public_origin: str, media_ttl: int):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt: str, *args) -> None:
-            logging.info("%s - %s", self.address_string(), fmt % args)
+            message = fmt % args
+            if "/media/" in message:
+                message = message.split("/media/", 1)[0] + "/media/[redacted]"
+            logging.info("%s - %s", self.address_string(), message)
 
         def _send(self, status: int, value: dict | None = None) -> None:
             body = b"" if value is None else json.dumps(value, ensure_ascii=False).encode("utf-8")
@@ -160,6 +373,23 @@ def make_handler(bridge: RustMcp, remote_token: str):
             if body:
                 self.wfile.write(body)
 
+        def _send_media(self, status: int, data: bytes | None = None,
+                        mime: str = "application/octet-stream", expires: int = 0,
+                        head: bool = False) -> None:
+            body = data or b""
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control",
+                             f"private, max-age={max(0, min(60, expires - int(time.time())))}")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            if status == 200:
+                self.send_header("Content-Disposition", "inline")
+            self.end_headers()
+            if body and not head:
+                self.wfile.write(body)
+
         def _authorized(self) -> bool:
             value = self.headers.get("Authorization", "")
             token = value[7:].strip() if value.startswith("Bearer ") else ""
@@ -168,7 +398,34 @@ def make_handler(bridge: RustMcp, remote_token: str):
         def do_GET(self) -> None:
             if self.path == "/health":
                 return self._send(200, {"status": "ok", "transport": "http-mcp"})
+            path = urlsplit(self.path).path
+            if path.startswith("/media/") or path.startswith("/mcp/media/"):
+                token = path.rsplit("/", 1)[-1]
+                return self._serve_media(token, head=False)
             return self._send(404, {"error": "not found"})
+
+        def do_HEAD(self) -> None:
+            path = urlsplit(self.path).path
+            if path.startswith("/media/") or path.startswith("/mcp/media/"):
+                token = path.rsplit("/", 1)[-1]
+                return self._serve_media(token, head=True)
+            return self._send(404, {"error": "not found"})
+
+        def _serve_media(self, token: str, head: bool) -> None:
+            if not token or len(token) > 128:
+                return self._send_media(404, head=head)
+            with MEDIA_LOCK:
+                entry = MEDIA_LINKS.get(token)
+            if entry is None or entry["expires"] <= time.time():
+                return self._send_media(404, head=head)
+            if entry["kind"] == "path":
+                payload = _read_local_image(Path(entry["value"]), MAX_SERVED_MEDIA)
+            else:
+                payload = _fetch_remote_image(entry["value"], MAX_SERVED_MEDIA)
+            if payload is None:
+                return self._send_media(404, head=head)
+            data, mime = payload
+            return self._send_media(200, data, mime, entry["expires"], head=head)
 
         def do_POST(self) -> None:
             if self.path != "/mcp":
@@ -218,6 +475,8 @@ def make_handler(bridge: RustMcp, remote_token: str):
                 logging.exception("request failed")
                 response = {"jsonrpc": "2.0", "id": message["id"],
                             "error": {"code": -32000, "message": str(error)}}
+            if method == "tools/call" and isinstance(response.get("result"), dict):
+                enrich_media_result(response["result"], public_origin, media_ttl)
             return self._send(200, response)
 
     return Handler
@@ -232,6 +491,10 @@ def main() -> None:
     parser.add_argument("--bind", default=os.environ.get("LMH_RS_BIND", "100.123.79.110"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("LMH_RS_PORT", "18510")))
     parser.add_argument("--plugin-id", default=os.environ.get("LMH_RS_PLUGIN_ID", "local.http-bridge"))
+    parser.add_argument("--public-origin",
+                        default=os.environ.get("LMH_RS_PUBLIC_ORIGIN", "https://hub.jxcz.top"))
+    parser.add_argument("--media-ttl", type=int,
+                        default=int(os.environ.get("LMH_RS_MEDIA_TTL", "900")))
     parser.add_argument("--log", type=Path)
     args = parser.parse_args()
 
@@ -267,7 +530,9 @@ def main() -> None:
         command += ["--qq-config", str(qq)]
 
     bridge = RustMcp(command, plugin_token)
-    server = ThreadingHTTPServer((args.bind, args.port), make_handler(bridge, remote_token))
+    server = ThreadingHTTPServer((args.bind, args.port),
+                                 make_handler(bridge, remote_token,
+                                              args.public_origin, args.media_ttl))
     server.daemon_threads = True
     logging.info("listening on http://%s:%s/mcp", args.bind, args.port)
     try:
