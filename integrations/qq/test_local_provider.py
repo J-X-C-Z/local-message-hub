@@ -14,7 +14,7 @@ from unittest.mock import patch
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from integrations.qq.local_provider import (
     HEADER, PAGE, RESERVE, LocalQQError, LocalQQProvider, _decode, _decrypt_page,
-    _keys, _qq_image_cache_names,
+    _keys, _qq_image_cache_names, _snapshot_lease_taken,
 )
 from integrations.qq import key_store
 
@@ -690,6 +690,30 @@ class LocalProviderTests(unittest.TestCase):
             self.assertTrue(Path(other._temp.name).is_dir())
         finally:
             other.close()
+
+    def test_snapshot_lease_marks_a_live_snapshot_as_taken(self):
+        self.fixture()
+        self.provider.conversations()
+        active = Path(self.provider._temp.name)
+
+        self.assertTrue(_snapshot_lease_taken(active))
+        self.provider.close()
+        self.assertFalse(_snapshot_lease_taken(active))
+
+    def test_snapshot_sweep_keeps_live_snapshot_whose_lease_is_held(self):
+        self.fixture()
+        self.provider.conversations()
+        active = Path(self.provider._temp.name)
+        old = time.time() - 3 * 60 * 60
+        os.utime(active, (old, old))
+        with patch('integrations.qq.local_provider._ACTIVE_SNAPSHOTS', set()):
+            other = LocalQQProvider(self.config, self.provider.cache_dir)
+            try:
+                other.conversations()
+            finally:
+                other.close()
+
+        self.assertTrue(active.is_dir())
 
     def test_close_releases_database_before_removing_snapshot(self):
         order = []

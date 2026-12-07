@@ -26,6 +26,54 @@ MEDIA_SCAN_LIMIT, MEDIA_SCAN_SECONDS = 200000, 5
 MAX_LOCAL_MEDIA_BYTES = 50 * 1024 * 1024
 SNAPSHOT_MAX_AGE_SECONDS = 2 * 60 * 60
 _ACTIVE_SNAPSHOTS = set()
+SNAPSHOT_OWNER_FILE = 'snapshot.owner'
+
+
+def _acquire_snapshot_lease(folder):
+    """Hold an OS-level lock in a snapshot folder so sweeps can tell it is live."""
+    try:
+        handle = open(Path(folder) / SNAPSHOT_OWNER_FILE, 'a+b')
+    except OSError:
+        return None
+    try:
+        handle.seek(0)
+        if os.name == 'nt':
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def _release_snapshot_lease(handle):
+    try:
+        handle.seek(0)
+        if os.name == 'nt':
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        handle.close()
+
+
+def _snapshot_lease_taken(folder):
+    """True when a live session still holds this snapshot's owner lock."""
+    owner = Path(folder) / SNAPSHOT_OWNER_FILE
+    if not owner.is_file():
+        return False
+    handle = _acquire_snapshot_lease(folder)
+    if handle is None:
+        return True
+    _release_snapshot_lease(handle)
+    return False
 
 
 def _qq_crc64(value):
@@ -222,6 +270,7 @@ class LocalQQProvider:
         self._conn = None
         self._temp = None
         self._temp_path = None
+        self._temp_lease = None
         self._profiles = {}
         self._groups = {}
         self._uins = {}
@@ -350,6 +399,7 @@ class LocalQQProvider:
         self._temp = tempfile.TemporaryDirectory(prefix='snapshot-', dir=self.cache_dir)
         self._temp_path = Path(self._temp.name).resolve()
         _ACTIVE_SNAPSHOTS.add(self._temp_path)
+        self._temp_lease = _acquire_snapshot_lease(self._temp_path)
         try:
             target = Path(self._temp.name) / 'nt_msg.db'
             self._snapshot(source, password, target)
@@ -421,6 +471,8 @@ class LocalQQProvider:
                 if path.is_symlink() or getattr(path, 'is_junction', lambda: False)():
                     continue
                 if path.resolve() in _ACTIVE_SNAPSHOTS:
+                    continue
+                if _snapshot_lease_taken(path):
                     continue
                 if entry.name.endswith('.stale'):
                     shutil.rmtree(path, ignore_errors=True)
@@ -757,6 +809,9 @@ class LocalQQProvider:
         if temp is not None:
             if self._temp_path is not None:
                 _ACTIVE_SNAPSHOTS.discard(self._temp_path)
+            if self._temp_lease is not None:
+                _release_snapshot_lease(self._temp_lease)
+                self._temp_lease = None
             self._temp_path = None
             try:
                 temp.cleanup()
