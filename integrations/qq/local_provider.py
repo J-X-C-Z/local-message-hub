@@ -7,6 +7,7 @@ import mimetypes
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import struct
 import tempfile
@@ -23,6 +24,8 @@ HEADER, PAGE, RESERVE = 1024, 4096, 48
 TABLES = {'private': 'c2c_msg_table', 'group': 'group_msg_table'}
 MEDIA_SCAN_LIMIT, MEDIA_SCAN_SECONDS = 200000, 5
 MAX_LOCAL_MEDIA_BYTES = 50 * 1024 * 1024
+SNAPSHOT_MAX_AGE_SECONDS = 2 * 60 * 60
+_ACTIVE_SNAPSHOTS = set()
 
 
 def _qq_crc64(value):
@@ -218,6 +221,7 @@ class LocalQQProvider:
         self.config_path, self.cache_dir = Path(config_path), Path(cache_dir)
         self._conn = None
         self._temp = None
+        self._temp_path = None
         self._profiles = {}
         self._groups = {}
         self._uins = {}
@@ -342,7 +346,10 @@ class LocalQQProvider:
             return self._conn
         source, password = self._discover()
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._sweep_stale_snapshots()
         self._temp = tempfile.TemporaryDirectory(prefix='snapshot-', dir=self.cache_dir)
+        self._temp_path = Path(self._temp.name).resolve()
+        _ACTIVE_SNAPSHOTS.add(self._temp_path)
         try:
             target = Path(self._temp.name) / 'nt_msg.db'
             self._snapshot(source, password, target)
@@ -396,6 +403,37 @@ class LocalQQProvider:
         except (OSError, sqlite3.Error):
             self.close()
             raise LocalQQError('database_unavailable', 'QQ 本地数据库读取失败，请检查目录、数据库完整性和密钥') from None
+
+    def _sweep_stale_snapshots(self):
+        """Best-effort removal of snapshot folders left behind by dead sessions."""
+        cutoff = time.time() - SNAPSHOT_MAX_AGE_SECONDS
+        try:
+            entries = list(os.scandir(self.cache_dir))
+        except OSError:
+            return
+        for entry in entries:
+            if not entry.name.startswith('snapshot-'):
+                continue
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                path = Path(entry.path)
+                if path.is_symlink() or getattr(path, 'is_junction', lambda: False)():
+                    continue
+                if path.resolve() in _ACTIVE_SNAPSHOTS:
+                    continue
+                if entry.name.endswith('.stale'):
+                    shutil.rmtree(path, ignore_errors=True)
+                    continue
+                if entry.stat(follow_symlinks=False).st_mtime > cutoff:
+                    continue
+                # Windows refuses the rename while another session still holds
+                # the snapshot open, so a busy folder is never half-removed.
+                trash = path.with_name(path.name + '.stale')
+                os.rename(path, trash)
+                shutil.rmtree(trash, ignore_errors=True)
+            except OSError:
+                continue
 
     def conversations(self):
         conn = self._open()
@@ -709,12 +747,21 @@ class LocalQQProvider:
         return found, limited
 
     def close(self):
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
-        if self._temp is not None:
-            self._temp.cleanup()
-            self._temp = None
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        temp, self._temp = self._temp, None
+        if temp is not None:
+            if self._temp_path is not None:
+                _ACTIVE_SNAPSHOTS.discard(self._temp_path)
+            self._temp_path = None
+            try:
+                temp.cleanup()
+            except OSError:
+                pass
         self._schemas.clear()
         self._profiles.clear()
         self._groups.clear()
@@ -724,3 +771,11 @@ class LocalQQProvider:
         self.account_id = ''
         self.warnings.clear()
         self._media_index = None
+
+    def __del__(self):
+        if getattr(self, '_conn', None) is None and getattr(self, '_temp', None) is None:
+            return
+        try:
+            self.close()
+        except Exception:
+            pass

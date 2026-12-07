@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import struct
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -628,6 +629,96 @@ class LocalProviderTests(unittest.TestCase):
             self.provider.send_target('peer2', 'private')
         self.assertEqual(failure.exception.code, 'send_target_private_unresolved')
         self.assertEqual(self.provider.avatar_buffers([{'id': '../secret'}]), {})
+
+    def test_stale_snapshots_are_swept_before_a_new_snapshot(self):
+        self.fixture()
+        self.provider.cache_dir.mkdir(parents=True, exist_ok=True)
+        stale = self.provider.cache_dir / 'snapshot-stale'
+        (stale / 'nested').mkdir(parents=True)
+        (stale / 'nested' / 'nt_msg.db').write_bytes(b'stale')
+        old = time.time() - 3 * 60 * 60
+        os.utime(stale, (old, old))
+        fresh = self.provider.cache_dir / 'snapshot-fresh'
+        fresh.mkdir()
+
+        self.provider.conversations()
+
+        self.assertFalse(stale.exists())
+        self.assertTrue(fresh.exists())
+        self.assertTrue(Path(self.provider._temp.name).is_dir())
+        self.assertEqual(list(self.provider.cache_dir.glob('snapshot-stale*')), [])
+
+    def test_snapshot_sweep_ignores_occupied_and_unreadable_entries(self):
+        self.fixture()
+        self.provider.cache_dir.mkdir(parents=True, exist_ok=True)
+        stale = self.provider.cache_dir / 'snapshot-busy'
+        stale.mkdir()
+        old = time.time() - 3 * 60 * 60
+        os.utime(stale, (old, old))
+        with patch('integrations.qq.local_provider.os.rename') as rename:
+            rename.side_effect = PermissionError('directory is in use')
+            self.provider.conversations()
+        self.assertTrue(stale.exists())
+        with patch('integrations.qq.local_provider.os.scandir') as scandir:
+            scandir.side_effect = OSError('unreadable cache')
+            self.provider.close()
+            self.provider.conversations()
+        self.assertTrue(self.provider.status()['available'])
+
+    def test_snapshot_sweep_cleans_previous_partial_rename(self):
+        self.fixture()
+        self.provider.cache_dir.mkdir(parents=True, exist_ok=True)
+        leftovers = self.provider.cache_dir / 'snapshot-gone.stale'
+        leftovers.mkdir()
+        old = time.time() - 3 * 60 * 60
+        os.utime(leftovers, (old, old))
+
+        self.provider.conversations()
+
+        self.assertFalse(leftovers.exists())
+
+    def test_snapshot_sweep_skips_active_snapshot_of_another_provider(self):
+        self.fixture()
+        self.provider.conversations()
+        active = Path(self.provider._temp.name)
+        old = time.time() - 3 * 60 * 60
+        os.utime(active, (old, old))
+        other = LocalQQProvider(self.config, self.provider.cache_dir)
+        try:
+            other.conversations()
+            self.assertTrue(active.is_dir())
+            self.assertTrue(Path(other._temp.name).is_dir())
+        finally:
+            other.close()
+
+    def test_close_releases_database_before_removing_snapshot(self):
+        order = []
+
+        class Conn:
+            def close(self):
+                order.append('conn')
+
+        class Temp:
+            def cleanup(self):
+                order.append('temp')
+
+        self.provider._conn = Conn()
+        self.provider._temp = Temp()
+        self.provider.close()
+
+        self.assertEqual(order, ['conn', 'temp'])
+        self.assertIsNone(self.provider._conn)
+        self.assertIsNone(self.provider._temp)
+
+    def test_close_swallows_snapshot_cleanup_errors(self):
+        class Temp:
+            def cleanup(self):
+                raise OSError('snapshot still locked')
+
+        self.provider._temp = Temp()
+        self.provider.close()
+
+        self.assertIsNone(self.provider._temp)
 
 
 if __name__ == '__main__':
