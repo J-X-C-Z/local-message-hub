@@ -1,8 +1,10 @@
 import base64
 import http.client
+import hashlib
 import importlib.util
 import json
 import os
+import struct
 import tempfile
 import threading
 import time
@@ -27,6 +29,12 @@ class BridgeMediaTests(unittest.TestCase):
         BRIDGE.MEDIA_LINKS.clear()
         BRIDGE.QQ_PIC_INDEX.clear()
         BRIDGE.QQ_PIC_AT = 0
+        self.cache_dir = tempfile.TemporaryDirectory()
+        BRIDGE.MEDIA_CACHE = Path(self.cache_dir.name) / "media-cache.sqlite3"
+        BRIDGE.MEDIA_CACHE_READY = False
+
+    def tearDown(self):
+        self.cache_dir.cleanup()
 
     def test_enriches_image_result_with_inline_content_and_expiring_link(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -72,6 +80,59 @@ class BridgeMediaTests(unittest.TestCase):
         self.assertTrue(BRIDGE._allowed_remote_url("https://gchat.qpic.cn/x.png"))
         self.assertFalse(BRIDGE._allowed_remote_url("http://127.0.0.1/x.jpg"))
         self.assertFalse(BRIDGE._allowed_remote_url("https://example.com/x.jpg"))
+        item = {"platform": "qq", "type": "image", "media_url": "deadbeefdeadbeefdeadbeefdeadbeef.jpg"}
+        self.assertEqual(
+            BRIDGE._qq_cdn_url(item),
+            "https://gchat.qpic.cn/gchatpic_new/0/0-0-DEADBEEFDEADBEEFDEADBEEFDEADBEEF/0",
+        )
+
+    def test_wechat_v2_dat_decodes_with_configured_key(self):
+        from cryptography.hazmat.primitives import padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        key = bytes.fromhex("00112233445566778899aabbccddeeff")
+        plain = PNG_1X1
+        padder = padding.PKCS7(128).padder()
+        padded = padder.update(plain) + padder.finalize()
+        cipher = Cipher(algorithms.AES(key), modes.ECB())
+        encrypted = cipher.encryptor().update(padded) + cipher.encryptor().finalize()
+        with tempfile.TemporaryDirectory() as directory:
+            user = Path(directory) / "user"
+            month = time.strftime("%Y-%m")
+            img_dir = user / "Documents" / "xwechat_files" / "acct" / "msg" / "attach" / "abcdef123456full" / month / "Img"
+            img_dir.mkdir(parents=True)
+            dat = img_dir / "candidate.dat"
+            dat.write_bytes(
+                b"\x07\x08V2\x08\x07"
+                + struct.pack("<LL", len(plain), 0)
+                + b"\x01"
+                + encrypted
+            )
+            item = {
+                "platform": "wechat",
+                "account_id": "acct",
+                "type": "image",
+                "id": "wx:abcdef123456:message_0.db:1",
+                "timestamp": int(time.time()),
+                "extra": {
+                    "media_id": hashlib.md5(plain).hexdigest(),
+                    "file_size": len(plain),
+                },
+            }
+            previous_user = os.environ.get("USERPROFILE")
+            previous_key = BRIDGE.WECHAT_IMAGE_KEY
+            os.environ["USERPROFILE"] = str(user)
+            BRIDGE.WECHAT_IMAGE_KEY = key
+            try:
+                resolved = BRIDGE._wechat_local_image(item)
+            finally:
+                BRIDGE.WECHAT_IMAGE_KEY = previous_key
+                if previous_user is None:
+                    os.environ.pop("USERPROFILE", None)
+                else:
+                    os.environ["USERPROFILE"] = previous_user
+            self.assertIsNotNone(resolved)
+            self.assertEqual(resolved.read_bytes(), plain)
 
     def test_qq_filename_resolves_against_local_pic_cache(self):
         with tempfile.TemporaryDirectory() as directory:

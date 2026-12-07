@@ -143,6 +143,65 @@ fn valid_context_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 1024 && !id.contains('\0')
 }
 
+fn image_cdn_url(platform: &str, raw: &str) -> Option<String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value.starts_with("http://") || value.starts_with("https://") {
+        return Some(value.to_owned());
+    }
+    if platform != "qq" {
+        return None;
+    }
+    let md5 = value
+        .strip_prefix("qq-media://")
+        .or_else(|| {
+            let (stem, ext) = value.rsplit_once('.')?;
+            let stem = stem.rsplit(['/', '\\']).next()?;
+            (ext.eq_ignore_ascii_case("png")
+                || ext.eq_ignore_ascii_case("jpg")
+                || ext.eq_ignore_ascii_case("jpeg")
+                || ext.eq_ignore_ascii_case("gif")
+                || ext.eq_ignore_ascii_case("webp")
+                || ext.eq_ignore_ascii_case("bmp"))
+            .then_some(stem)
+        })?;
+    (md5.len() == 32 && md5.bytes().all(|b| b.is_ascii_hexdigit())).then(|| {
+        format!(
+            "https://gchat.qpic.cn/gchatpic_new/0/0-0-{}/0",
+            md5.to_ascii_uppercase()
+        )
+    })
+}
+
+fn attach_image_cdn_urls(value: &mut Value) {
+    let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in items {
+        if !matches!(item.get("type").and_then(Value::as_str), Some("image" | "sticker" | "emoji")) {
+            continue;
+        }
+        let platform = item.get("platform").and_then(Value::as_str).unwrap_or("");
+        let url = item.get("media_url").and_then(Value::as_str)
+            .and_then(|raw| image_cdn_url(platform, raw))
+            .or_else(|| item.get("file_name").and_then(Value::as_str)
+                .and_then(|raw| image_cdn_url(platform, raw)));
+        let Some(url) = url else { continue };
+        let Some(media) = item
+            .as_object_mut()
+            .map(|object| {
+                object
+            .entry("media")
+            .or_insert_with(|| json!({}))
+            })
+        else { continue };
+        let Some(media) = media.as_object_mut() else { continue };
+        media.insert("cdn_url".to_owned(), json!(url));
+    }
+}
+
 impl ContextQuery {
     fn validate(&self, quoted: bool) -> Result<(usize, usize)> {
         if !valid_context_id(&self.conversation_id) {
@@ -936,10 +995,14 @@ impl Store {
             .chain(newer)
             .map(|(_, _, value)| value)
             .collect::<Vec<_>>();
-        Ok(Some(
+        let mut result = Some(
             json!({"items":items,"total":total,"target_index":target_index,
                        "has_more_before":has_more_before,"has_more_after":has_more_after}),
-        ))
+        );
+        if let Some(value) = result.as_mut() {
+            attach_image_cdn_urls(value);
+        }
+        Ok(result)
     }
 
     pub fn contacts(&self, q: &Query) -> Result<Value> {

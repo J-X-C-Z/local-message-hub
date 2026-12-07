@@ -8,13 +8,16 @@ including ``index_messages`` and hybrid ``search_messages``.
 
 import argparse
 import base64
+import hashlib
 import hmac
 import json
 import logging
 import os
 import queue
 import secrets
+import sqlite3
 import stat
+import struct
 import subprocess
 import threading
 import time
@@ -35,6 +38,12 @@ MEDIA_LOCK = threading.Lock()
 QQ_PIC_INDEX: dict[str, Path] = {}
 QQ_PIC_AT = 0.0
 QQ_PIC_LOCK = threading.Lock()
+MEDIA_CACHE = Path(os.environ.get(
+    "LMH_MEDIA_CACHE", str(Path(__file__).with_name("media-resolution.sqlite3"))
+))
+MEDIA_CACHE_LOCK = threading.Lock()
+MEDIA_CACHE_READY = False
+WECHAT_IMAGE_KEY: bytes | None = None
 
 
 def _sniff_image(data: bytes) -> tuple[str, str] | None:
@@ -124,6 +133,161 @@ def _qq_pic_path(item: dict) -> Path | None:
             path = QQ_PIC_INDEX.get(name.lower())
         if path is not None and path.is_file():
             return path
+    return None
+
+
+def _qq_cdn_url(item: dict) -> str | None:
+    if item.get("platform") != "qq" or item.get("type") not in ("image", "sticker"):
+        return None
+    for candidate in (item.get("media_url"), item.get("file_name")):
+        if not isinstance(candidate, str):
+            continue
+        stem, dot, ext = candidate.strip().rpartition(".")
+        if not dot or ext.lower() not in ("jpg", "jpeg", "png", "gif", "webp", "bmp"):
+            continue
+        md5 = Path(stem).name
+        if len(md5) == 32 and all(ch in "0123456789abcdefABCDEF" for ch in md5):
+            return f"https://gchat.qpic.cn/gchatpic_new/0/0-0-{md5.upper()}/0"
+    return None
+
+
+def _media_cache_ready() -> None:
+    global MEDIA_CACHE_READY
+    if MEDIA_CACHE_READY:
+        return
+    MEDIA_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(MEDIA_CACHE) as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS media_resolution("
+            "message_id TEXT PRIMARY KEY, kind TEXT NOT NULL, value TEXT NOT NULL, "
+            "mime TEXT, size INTEGER, resolved_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)"
+        )
+    MEDIA_CACHE_READY = True
+
+
+def _cache_get(message_id: str) -> tuple[str, str, str | None, int | None] | None:
+    with MEDIA_CACHE_LOCK:
+        _media_cache_ready()
+        with sqlite3.connect(MEDIA_CACHE) as db:
+            row = db.execute(
+                "SELECT kind,value,mime,size,expires_at FROM media_resolution WHERE message_id=?",
+                (message_id,),
+            ).fetchone()
+    if not row or row[4] <= int(time.time()):
+        return None
+    kind, value, mime, size, _ = row
+    if kind == "path" and not Path(value).is_file():
+        return None
+    return kind, value, mime, size
+
+
+def _cache_put(message_id: str, kind: str, value: str,
+               mime: str | None = None, size: int | None = None) -> None:
+    now = int(time.time())
+    ttl = 7 * 24 * 3600 if kind == "url" else 24 * 3600
+    with MEDIA_CACHE_LOCK:
+        _media_cache_ready()
+        with sqlite3.connect(MEDIA_CACHE) as db:
+            db.execute(
+                "INSERT INTO media_resolution(message_id,kind,value,mime,size,resolved_at,expires_at) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET "
+                "kind=excluded.kind,value=excluded.value,mime=excluded.mime,size=excluded.size,"
+                "resolved_at=excluded.resolved_at,expires_at=excluded.expires_at",
+                (message_id, kind, value, mime, size, now, now + ttl),
+            )
+
+
+def _decode_wechat_v2(path: Path) -> tuple[bytes, str] | None:
+    if WECHAT_IMAGE_KEY is None:
+        return None
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if len(data) < 31 or data[:6] != b"\x07\x08V2\x08\x07":
+        return None
+    aes_size, xor_size = struct.unpack_from("<LL", data, 6)
+    aligned = aes_size + (16 - aes_size % 16)
+    if 15 + aligned > len(data) or xor_size > len(data):
+        return None
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        dec = Cipher(algorithms.AES(WECHAT_IMAGE_KEY), modes.ECB()).decryptor()
+        aes = dec.update(data[15:15 + aligned]) + dec.finalize()
+    except Exception:
+        return None
+    pad = aes[-1] if aes else 0
+    if 0 < pad <= 16 and aes[-pad:] == bytes([pad]) * pad:
+        aes = aes[:-pad]
+    raw_end = len(data) - xor_size
+    raw = data[15 + aligned:raw_end] if 15 + aligned < raw_end else b""
+    tail = bytes(byte ^ 0x88 for byte in data[raw_end:])
+    plain = aes + raw + tail
+    sniffed = _sniff_image(plain)
+    return (plain, sniffed[0]) if sniffed else None
+
+
+def _wechat_local_image(item: dict) -> Path | None:
+    if WECHAT_IMAGE_KEY is None or item.get("platform") != "wechat":
+        return None
+    if item.get("type") not in ("image", "sticker", "emoji"):
+        return None
+    message_id = str(item.get("id") or "")
+    parts = message_id.split(":")
+    if len(parts) != 4 or parts[0] != "wx":
+        return None
+    conv_prefix, month = parts[1], time.strftime("%Y-%m", time.localtime(int(item.get("timestamp") or 0)))
+    if not conv_prefix or not month:
+        return None
+    base = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Documents" / "xwechat_files"
+    account = str(item.get("account_id") or "")
+    roots = list(base.glob(f"{account}/msg/attach/{conv_prefix}*/{month}/Img"))
+    if not roots:
+        roots = list(base.glob(f"*/msg/attach/{conv_prefix}*/{month}/Img"))
+    extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
+    wanted = str(extra.get("media_id") or "").lower()
+    if not wanted:
+        return None
+    candidates = []
+    for root in roots:
+        for path in root.glob("*.dat"):
+            if path.name.endswith("_t.dat"):
+                continue
+            candidates.append(path)
+    for path in candidates:
+        decoded = _decode_wechat_v2(path)
+        if decoded is None:
+            continue
+        plain, mime = decoded
+        if hashlib.md5(plain).hexdigest() != wanted:
+            continue
+        suffix = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif",
+                  "image/webp": ".webp", "image/bmp": ".bmp"}.get(mime, ".bin")
+        out_dir = MEDIA_CACHE.parent / "media-cache" / "wechat"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = out_dir / f"{hashlib.sha256(plain).hexdigest()[:32]}{suffix}"
+        if not out.exists():
+            out.write_bytes(plain)
+        return out
+    return None
+
+
+def _resolve_media(item: dict) -> tuple[str, str, str | None, int | None] | None:
+    message_id = str(item.get("id") or "")
+    cached = _cache_get(message_id)
+    if cached is not None:
+        return cached
+    local = _local_media_path(item) or _qq_pic_path(item) or _wechat_local_image(item)
+    if local is not None:
+        payload = _read_local_image(local, MAX_SERVED_MEDIA)
+        if payload is not None:
+            data, mime = payload
+            _cache_put(message_id, "path", str(local), mime, len(data))
+            return "path", str(local), mime, len(data)
+    remote = _remote_media_url(item) or _qq_cdn_url(item)
+    if remote is not None:
+        _cache_put(message_id, "url", remote)
+        return "url", remote, None, None
     return None
 
 
@@ -249,23 +413,29 @@ def enrich_media_result(result: dict, public_origin: str, ttl: int) -> None:
             continue
         info = item.get("media") if isinstance(item.get("media"), dict) else {}
         message_id = str(item.get("id") or "")
-        local = _local_media_path(item) or _qq_pic_path(item)
-        remote = None if local else _remote_media_url(item)
-        if local is not None:
-            token, expires = issue_media_link("path", str(local), ttl)
-        elif remote is not None:
-            token, expires = issue_media_link("url", remote, ttl)
+        resolved = _resolve_media(item)
+        if resolved is not None:
+            kind, value, mime_hint, size_hint = resolved
+            token, expires = issue_media_link(kind, value, ttl)
         else:
             token = expires = None
         if token is not None:
             info["download_url"] = f"{public_origin.rstrip('/')}/media/{token}"
             info["download_expires_at"] = expires
+            if kind == "url":
+                info["cdn_url"] = value
+            if mime_hint:
+                info["mime_type"] = mime_hint
+            if size_hint:
+                info["size"] = size_hint
         if not info.get("inline"):
-            if local is not None:
-                payload = _read_local_image(local)
-            elif remote is not None and remote_fetches < 2:
+            if resolved is None:
+                payload = None
+            elif kind == "path":
+                payload = _read_local_image(Path(value))
+            elif remote_fetches < 2:
                 remote_fetches += 1
-                payload = _fetch_remote_image(remote)
+                payload = _fetch_remote_image(value)
             else:
                 payload = None
             if payload is not None:
@@ -549,8 +719,19 @@ def main() -> None:
                         default=os.environ.get("LMH_RS_PUBLIC_ORIGIN", "https://hub.jxcz.top"))
     parser.add_argument("--media-ttl", type=int,
                         default=int(os.environ.get("LMH_RS_MEDIA_TTL", "900")))
+    parser.add_argument("--wechat-image-key",
+                        default=os.environ.get("LMH_WECHAT_IMAGE_KEY", ""))
     parser.add_argument("--log", type=Path)
     args = parser.parse_args()
+
+    global WECHAT_IMAGE_KEY
+    if args.wechat_image_key:
+        try:
+            WECHAT_IMAGE_KEY = bytes.fromhex(args.wechat_image_key)
+        except ValueError:
+            WECHAT_IMAGE_KEY = args.wechat_image_key.encode("ascii")[:16]
+        if len(WECHAT_IMAGE_KEY) != 16:
+            raise SystemExit("--wechat-image-key must be 16 bytes or 32 hex characters")
 
     data = args.data
     log_path = args.log or data / "http-mcp.log"

@@ -27,6 +27,7 @@ url = "=2.5.8"
 flate2 = "=1.1.11"
 crc32fast = "=1.5.5"
 image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+zstd = { version = "=0.13.6", default-features = false }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 
 tempfile = "=3.27.0"

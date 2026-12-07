@@ -681,13 +681,24 @@ fn decode_qq_message(blob: &[u8]) -> (String, MessageMeta) {
                 if meta.file_name.is_none() {
                     meta.file_name = fname.clone();
                 }
+                let cdn = md5.as_ref().map(|m| {
+                    format!(
+                        "https://gchat.qpic.cn/gchatpic_new/0/0-0-{}/0",
+                        m.to_ascii_uppercase()
+                    )
+                });
                 if meta.media_url.is_none() {
                     meta.media_url = local_path
                         .clone()
+                        .filter(|path| Path::new(path).is_absolute())
+                        .or_else(|| cdn.clone())
                         .or_else(|| md5.as_ref().map(|m| format!("qq-media://{m}")));
                 }
                 if let Some(p) = local_path {
                     extra.insert("local_path".into(), serde_json::json!(p));
+                }
+                if let Some(url) = cdn {
+                    extra.insert("cdn_url".into(), serde_json::json!(url));
                 }
                 if let Some(m) = md5 {
                     extra.insert("media_id".into(), serde_json::json!(m));
@@ -1039,5 +1050,25 @@ mod tests {
         assert!(atxt.contains("作业提交") && atxt.contains("今晚截止"));
         assert_eq!(ameta.msg_type.as_deref(), Some("link"));
         assert_eq!(ameta.media_url.as_deref(), Some("https://example.com/hw"));
+    }
+
+    #[test]
+    fn qq_image_with_filename_only_uses_public_cdn_locator() {
+        let mut img_el = Vec::new();
+        pb_varint(45002, 2, &mut img_el);
+        pb_bytes(45401, b"deadbeef.png", &mut img_el);
+        pb_bytes(45402, b"deadbeef.png", &mut img_el);
+        pb_bytes(45403, b"deadbeef", &mut img_el);
+        let mut msg = Vec::new();
+        pb_bytes(40800, &img_el, &mut msg);
+        let (_, meta) = decode_qq_message(&msg);
+        assert_eq!(
+            meta.media_url.as_deref(),
+            Some("https://gchat.qpic.cn/gchatpic_new/0/0-0-DEADBEEF/0")
+        );
+        assert!(meta
+            .extra
+            .as_deref()
+            .is_some_and(|extra| extra.contains("gchat.qpic.cn")));
     }
 }

@@ -771,11 +771,26 @@ fn extract_xml_attr(xml: &str, attr: &str) -> Option<String> {
     }
 }
 
-fn maybe_decompress_zlib(raw: &[u8]) -> Option<Vec<u8>> {
+const MAX_DECOMPRESSED_MESSAGE: u64 = 8 * 1024 * 1024;
+
+fn maybe_decompress(raw: &[u8]) -> Option<Vec<u8>> {
     if raw.len() >= 2 && raw[0] == 0x78 && matches!(raw[1], 0x01 | 0x5e | 0x9c | 0xda) {
         let mut dec = flate2::read::ZlibDecoder::new(raw);
         let mut out = Vec::new();
         if dec.read_to_end(&mut out).is_ok() && !out.is_empty() {
+            return Some(out);
+        }
+    }
+    if raw.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        let dec = zstd::stream::read::Decoder::new(raw).ok()?;
+        let mut out = Vec::new();
+        if dec
+            .take(MAX_DECOMPRESSED_MESSAGE + 1)
+            .read_to_end(&mut out)
+            .is_ok()
+            && !out.is_empty()
+            && out.len() as u64 <= MAX_DECOMPRESSED_MESSAGE
+        {
             return Some(out);
         }
     }
@@ -822,7 +837,7 @@ fn decode_wechat_message(raw: &[u8], local_type: i64) -> (String, MessageMeta) {
         ..Default::default()
     };
 
-    let decompressed = maybe_decompress_zlib(raw);
+    let decompressed = maybe_decompress(raw);
     let bytes = decompressed.as_deref().unwrap_or(raw);
     if bytes.is_empty() {
         return (format!("[{label}]"), meta);
@@ -1326,6 +1341,11 @@ mod tests {
         let compressed = enc.finish().unwrap();
         let (z_txt, _) = decode_wechat_message(&compressed, 1);
         assert_eq!(z_txt, "收到！");
+
+        let zstd = zstd::stream::encode_all("收到 zstd！".as_bytes(), 0).unwrap();
+        assert_eq!(maybe_decompress(&zstd).as_deref(), Some("收到 zstd！".as_bytes()));
+        let (zs_txt, _) = decode_wechat_message(&zstd, 1);
+        assert_eq!(zs_txt, "收到 zstd！");
 
         let img_xml = br#"<msg><img md5="deadbeef" length="12345" cdnbigimgurl="https://example.com/a.jpg"/></msg>"#;
         let (img_txt, img_meta) = decode_wechat_message(img_xml, 3);
