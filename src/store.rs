@@ -407,25 +407,19 @@ impl Store {
         } else {
             0
         };
-        let (vector_indexed_count, vector_blob_count) =
-            if table_exists(&db, "native_message_embeddings")? {
-                db.query_row(
-                    "SELECT
-                        COALESCE(SUM(CASE WHEN model_id IS NOT NULL AND content_hash IS NOT NULL
-                                          THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN vector IS NOT NULL THEN 1 ELSE 0 END), 0)
-                     FROM native_message_embeddings",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?
-            } else {
-                (0, 0)
-            };
+        let vector_indexed_count = if table_exists(&db, "native_message_embeddings")? {
+            db.query_row(
+                "SELECT COUNT(*) FROM native_message_embeddings WHERE model_id IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?
+        } else {
+            0
+        };
         Ok(json!({"status":"ok", "schema_version":schema_version,
             "fts_enabled": has_fts(&db)?,
             "fts_indexed_count": fts_indexed_count,
             "vector_indexed_count": vector_indexed_count,
-            "vector_blob_count": vector_blob_count,
             "total_messages": total_messages,
             "read_only":true}))
     }

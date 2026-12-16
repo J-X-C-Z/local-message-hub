@@ -49,11 +49,11 @@ python scripts/index-live-messages.py \
   --batch 500
 ```
 
-`GET /api/v1/status` reports `fts_indexed_count`, `vector_indexed_count`,
-`vector_blob_count` and `total_messages`. A vector checkpoint can legitimately
-have no vector when none of its words are in the local model. Ranked search
-falls back to keyword mode with `index_incomplete` until every eligible message
-has a checkpoint for the active model.
+`GET /api/v1/status` reports `fts_indexed_count`, `vector_indexed_count` and
+`total_messages`. A vector checkpoint can legitimately have no vector when none
+of its words are in the local model. Ranked search falls back to keyword mode
+with `index_incomplete` until every eligible message has a checkpoint for the
+active model.
 
 `sync_sources` also indexes up to 500 queued messages per successful source
 sync, so new and revised messages are covered without a separate daemon. The

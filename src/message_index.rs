@@ -563,7 +563,6 @@ mod tests {
         assert_eq!(partial["fts_enabled"], true);
         assert_eq!(partial["fts_indexed_count"], 1);
         assert_eq!(partial["vector_indexed_count"], 1);
-        assert_eq!(partial["vector_blob_count"], 1);
         assert_eq!(partial["total_messages"], 2);
         let fallback = store
             .ranked_search(&query, RankedSearch::Hybrid, Some(&embeddings))
@@ -577,7 +576,6 @@ mod tests {
         let complete = store.status().unwrap();
         assert_eq!(complete["fts_indexed_count"], 2);
         assert_eq!(complete["vector_indexed_count"], 2);
-        assert_eq!(complete["vector_blob_count"], 1);
         let hybrid = store
             .ranked_search(&query, RankedSearch::Hybrid, Some(&embeddings))
             .unwrap();
