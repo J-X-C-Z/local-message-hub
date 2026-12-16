@@ -399,8 +399,35 @@ impl Store {
         if ready != 5 {
             return Err(StoreError::Schema);
         }
+        let total_messages: i64 = db.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        let fts_indexed_count = if table_exists(&db, "native_message_fts_docsize")? {
+            db.query_row("SELECT COUNT(*) FROM native_message_fts_docsize", [], |r| r.get(0))?
+        } else if table_exists(&db, "messages_fts_docsize")? {
+            db.query_row("SELECT COUNT(*) FROM messages_fts_docsize", [], |r| r.get(0))?
+        } else {
+            0
+        };
+        let (vector_indexed_count, vector_blob_count) =
+            if table_exists(&db, "native_message_embeddings")? {
+                db.query_row(
+                    "SELECT
+                        COALESCE(SUM(CASE WHEN model_id IS NOT NULL AND content_hash IS NOT NULL
+                                          THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN vector IS NOT NULL THEN 1 ELSE 0 END), 0)
+                     FROM native_message_embeddings",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?
+            } else {
+                (0, 0)
+            };
         Ok(json!({"status":"ok", "schema_version":schema_version,
-            "fts_enabled": has_fts(&db)?, "read_only":true}))
+            "fts_enabled": has_fts(&db)?,
+            "fts_indexed_count": fts_indexed_count,
+            "vector_indexed_count": vector_indexed_count,
+            "vector_blob_count": vector_blob_count,
+            "total_messages": total_messages,
+            "read_only":true}))
     }
 
     pub fn conversations(&self, q: &Query) -> Result<Value> {
@@ -518,7 +545,12 @@ impl Store {
         let mut filters = message_scope(q, false);
         append_message_metadata_filters(q, &mut filters)?;
         if !has_ranked_index(&tx, &filters, model).map_err(ranked_sql_error)? {
-            return fallback("index_unbuilt", Some(model.id()));
+            let status = if has_any_ranked_index(&tx, &filters, model).map_err(ranked_sql_error)? {
+                "index_incomplete"
+            } else {
+                "index_unbuilt"
+            };
+            return fallback(status, Some(model.id()));
         }
         let Some(vector) = model.embed(&q.q) else {
             return fallback("query_out_of_vocabulary", Some(model.id()));
@@ -1195,7 +1227,7 @@ pub(crate) fn exact_search_export_filter_sql(
 }
 
 fn append_message_filters(db:&Connection,q:&Query,conditions:&mut Conditions)->Result<Option<String>> {
-    let fts=if q.q.chars().take(3).count()==3 && has_fts(db)? {
+    let fts=if q.q.chars().take(3).count()==3 && has_legacy_fts(db)? {
         Some(format!("\"{}\"",q.q.replace('"',"\"\"")))
     } else { None };
     append_literal_filters(q, conditions)?;
@@ -1217,8 +1249,19 @@ fn append_message_metadata_filters(q: &Query, conditions: &mut Conditions) -> Re
 const EMBEDDING_MESSAGE: &str = "e.platform=m.platform AND e.account_id=m.account_id AND e.message_id=m.id";
 
 fn has_ranked_index(db: &Connection, filters: &Conditions, model: &Model) -> rusqlite::Result<bool> {
+    let sql = format!("SELECT NOT EXISTS(SELECT 1 FROM messages m
+        LEFT JOIN native_message_embeddings e ON {EMBEDDING_MESSAGE}
+        WHERE m.text IS NOT NULL AND m.text<>''
+          AND (e.model_id IS NULL OR e.model_id<>? OR e.content_hash IS NULL)
+          {})", filters.and_sql());
+    let id = Sql::Text(model.id().to_owned());
+    db.query_row(&sql, params_from_iter([&id].into_iter().chain(&filters.values)), |row| row.get(0))
+}
+
+fn has_any_ranked_index(db: &Connection, filters: &Conditions, model: &Model) -> rusqlite::Result<bool> {
     let sql = format!("SELECT EXISTS(SELECT 1 FROM native_message_embeddings e
-        JOIN messages m ON {EMBEDDING_MESSAGE} WHERE e.model_id=? {})", filters.and_sql());
+        JOIN messages m ON {EMBEDDING_MESSAGE}
+        WHERE e.model_id=? AND e.content_hash IS NOT NULL {})", filters.and_sql());
     let id = Sql::Text(model.id().to_owned());
     db.query_row(&sql, params_from_iter([&id].into_iter().chain(&filters.values)), |row| row.get(0))
 }
@@ -1338,9 +1381,17 @@ fn reciprocal_rank_fusion_deduplicates_and_prefers_overlap() {
 }
 
 fn has_fts(db: &Connection) -> rusqlite::Result<bool> {
+    Ok(table_exists(db, "native_message_fts")? || table_exists(db, "messages_fts")?)
+}
+
+fn has_legacy_fts(db: &Connection) -> rusqlite::Result<bool> {
+    table_exists(db, "messages_fts")
+}
+
+fn table_exists(db: &Connection, name: &str) -> rusqlite::Result<bool> {
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='messages_fts')",
-        [],
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+        [name],
         |r| r.get(0),
     )
 }

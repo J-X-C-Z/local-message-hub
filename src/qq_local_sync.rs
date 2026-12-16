@@ -690,7 +690,7 @@ fn decode_qq_message(blob: &[u8]) -> (String, MessageMeta) {
                 if meta.media_url.is_none() {
                     meta.media_url = local_path
                         .clone()
-                        .filter(|path| Path::new(path).is_absolute())
+                        .filter(|path| Path::new(path).has_root())
                         .or_else(|| cdn.clone())
                         .or_else(|| md5.as_ref().map(|m| format!("qq-media://{m}")));
                 }

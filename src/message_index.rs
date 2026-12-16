@@ -430,6 +430,7 @@ fn build_batch(
 mod tests {
     use super::*;
     use crate::events::{IngestRequest, NormalizedMessage};
+    use crate::store::{Query, RankedSearch, Store};
 
     #[test]
     fn local_model_matches_synonyms_and_longest_han_tokens() {
@@ -513,5 +514,74 @@ mod tests {
         };
         assert_eq!(matches("automobile"), 0);
         assert_eq!(matches("car"), 1);
+    }
+
+    #[test]
+    fn native_status_reports_coverage_and_rejects_partial_ranked_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = EventStore::init(dir.path()).unwrap();
+        for (key, id, text) in [
+            ("first", "semantic", "automobile"),
+            ("second", "unknown", "unknown punctuation!?"),
+        ] {
+            events
+                .ingest(
+                    "fixture",
+                    IngestRequest {
+                        idempotency_key: key.into(),
+                        messages: vec![NormalizedMessage {
+                            platform: "qq".into(),
+                            account_id: "owner".into(),
+                            conversation_id: "room".into(),
+                            message_id: id.into(),
+                            title: None,
+                            sender_id: None,
+                            sender_name: None,
+                            timestamp: 1,
+                            is_self: false,
+                            text: Some(text.into()),
+                        }],
+                    },
+                )
+                .unwrap();
+        }
+        prepare(&events).unwrap();
+        let store = Store::open_live(events.clone()).unwrap();
+        let embeddings =
+            Embeddings::Ready(Model::parse(b"1 2\nautomobile 1 0\n").unwrap());
+        let scope = Scope { platform: Some("qq"), account_id: Some("owner") };
+        let query = Query {
+            platform: "qq".into(),
+            account_id: "owner".into(),
+            q: "automobile".into(),
+            ..Query::default()
+        };
+
+        let first = build(&events, &embeddings, scope, 1, false).unwrap();
+        assert_eq!(first["pending"], 1);
+        let partial = store.status().unwrap();
+        assert_eq!(partial["fts_enabled"], true);
+        assert_eq!(partial["fts_indexed_count"], 1);
+        assert_eq!(partial["vector_indexed_count"], 1);
+        assert_eq!(partial["vector_blob_count"], 1);
+        assert_eq!(partial["total_messages"], 2);
+        let fallback = store
+            .ranked_search(&query, RankedSearch::Hybrid, Some(&embeddings))
+            .unwrap();
+        assert_eq!(fallback["mode"], "keyword");
+        assert_eq!(fallback["message_index"]["status"], "index_incomplete");
+
+        let second = build(&events, &embeddings, scope, 1, false).unwrap();
+        assert_eq!(second["pending"], 0);
+        assert_eq!(second["indexed"], 0);
+        let complete = store.status().unwrap();
+        assert_eq!(complete["fts_indexed_count"], 2);
+        assert_eq!(complete["vector_indexed_count"], 2);
+        assert_eq!(complete["vector_blob_count"], 1);
+        let hybrid = store
+            .ranked_search(&query, RankedSearch::Hybrid, Some(&embeddings))
+            .unwrap();
+        assert_eq!(hybrid["mode"], "hybrid");
+        assert_eq!(hybrid["items"][0]["id"], "semantic");
     }
 }

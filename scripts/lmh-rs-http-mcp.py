@@ -22,6 +22,7 @@ import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import Request, url2pathname, urlopen
@@ -156,23 +157,25 @@ def _media_cache_ready() -> None:
     if MEDIA_CACHE_READY:
         return
     MEDIA_CACHE.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(MEDIA_CACHE) as db:
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS media_resolution("
-            "message_id TEXT PRIMARY KEY, kind TEXT NOT NULL, value TEXT NOT NULL, "
-            "mime TEXT, size INTEGER, resolved_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)"
-        )
+    with closing(sqlite3.connect(MEDIA_CACHE)) as db:
+        with db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS media_resolution("
+                "message_id TEXT PRIMARY KEY, kind TEXT NOT NULL, value TEXT NOT NULL, "
+                "mime TEXT, size INTEGER, resolved_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)"
+            )
     MEDIA_CACHE_READY = True
 
 
 def _cache_get(message_id: str) -> tuple[str, str, str | None, int | None] | None:
     with MEDIA_CACHE_LOCK:
         _media_cache_ready()
-        with sqlite3.connect(MEDIA_CACHE) as db:
-            row = db.execute(
-                "SELECT kind,value,mime,size,expires_at FROM media_resolution WHERE message_id=?",
-                (message_id,),
-            ).fetchone()
+        with closing(sqlite3.connect(MEDIA_CACHE)) as db:
+            with db:
+                row = db.execute(
+                    "SELECT kind,value,mime,size,expires_at FROM media_resolution WHERE message_id=?",
+                    (message_id,),
+                ).fetchone()
     if not row or row[4] <= int(time.time()):
         return None
     kind, value, mime, size, _ = row
@@ -187,14 +190,15 @@ def _cache_put(message_id: str, kind: str, value: str,
     ttl = 7 * 24 * 3600 if kind == "url" else 24 * 3600
     with MEDIA_CACHE_LOCK:
         _media_cache_ready()
-        with sqlite3.connect(MEDIA_CACHE) as db:
-            db.execute(
-                "INSERT INTO media_resolution(message_id,kind,value,mime,size,resolved_at,expires_at) "
-                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET "
-                "kind=excluded.kind,value=excluded.value,mime=excluded.mime,size=excluded.size,"
-                "resolved_at=excluded.resolved_at,expires_at=excluded.expires_at",
-                (message_id, kind, value, mime, size, now, now + ttl),
-            )
+        with closing(sqlite3.connect(MEDIA_CACHE)) as db:
+            with db:
+                db.execute(
+                    "INSERT INTO media_resolution(message_id,kind,value,mime,size,resolved_at,expires_at) "
+                    "VALUES(?,?,?,?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET "
+                    "kind=excluded.kind,value=excluded.value,mime=excluded.mime,size=excluded.size,"
+                    "resolved_at=excluded.resolved_at,expires_at=excluded.expires_at",
+                    (message_id, kind, value, mime, size, now, now + ttl),
+                )
 
 
 def _decode_wechat_v2(path: Path) -> tuple[bytes, str] | None:
