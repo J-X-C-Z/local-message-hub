@@ -319,84 +319,93 @@ impl WeChatLocalSyncer {
         src_path: &Path,
         key: &[u8],
     ) -> Result<(PathBuf, bool), String> {
-        let safe_name = rel.replace(['/', '\\'], "__");
-        let dst_path = self.cache_dir.join(&safe_name);
-        let stamp_path = self.cache_dir.join(format!("{safe_name}.stamp"));
+        ensure_decrypted_snapshot(&self.cache_dir, rel, src_path, key)
+    }
+}
 
-        let wal_path = PathBuf::from(format!("{}-wal", src_path.display()));
-        let (db_len, db_mtime_ns) = file_meta(src_path)?;
-        let (wal_len, wal_mtime_ns) = if wal_path.exists() {
-            file_meta(&wal_path).unwrap_or((0, 0))
-        } else {
-            (0, 0)
-        };
-        let wal_salt = if wal_len >= WAL_HEADER_SZ as u64 {
-            read_wal_salt(&wal_path).unwrap_or([0u8; 8])
-        } else {
-            [0u8; 8]
-        };
-        let wal_frames = if wal_len >= WAL_HEADER_SZ as u64 {
-            ((wal_len as usize) - WAL_HEADER_SZ) / WAL_FRAME_SZ
-        } else {
-            0
-        };
+/// Shared read-only SQLCipher snapshot + WAL merge used by WeChat and Moments.
+pub(crate) fn ensure_decrypted_snapshot(
+    cache_dir: &Path,
+    rel: &str,
+    src_path: &Path,
+    key: &[u8],
+) -> Result<(PathBuf, bool), String> {
+    fs::create_dir_all(cache_dir).map_err(|e| format!("create cache dir failed: {e}"))?;
+    let safe_name = rel.replace(['/', '\\'], "__");
+    let dst_path = cache_dir.join(&safe_name);
+    let stamp_path = cache_dir.join(format!("{safe_name}.stamp"));
 
-        let old_stamp: Option<DbStamp> = fs::read_to_string(&stamp_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok());
+    let wal_path = PathBuf::from(format!("{}-wal", src_path.display()));
+    let (db_len, db_mtime_ns) = file_meta(src_path)?;
+    let (wal_len, wal_mtime_ns) = if wal_path.exists() {
+        file_meta(&wal_path).unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+    let wal_salt = if wal_len >= WAL_HEADER_SZ as u64 {
+        read_wal_salt(&wal_path).unwrap_or([0u8; 8])
+    } else {
+        [0u8; 8]
+    };
+    let wal_frames = if wal_len >= WAL_HEADER_SZ as u64 {
+        ((wal_len as usize) - WAL_HEADER_SZ) / WAL_FRAME_SZ
+    } else {
+        0
+    };
 
-        if let Some(prev) = &old_stamp {
-            if dst_path.exists()
-                && prev.db_len == db_len
-                && prev.db_mtime_ns == db_mtime_ns
-                && prev.wal_len == wal_len
-                && prev.wal_mtime_ns == wal_mtime_ns
-            {
-                return Ok((dst_path, false));
-            }
-            // Incremental WAL append if DB untouched and WAL salt unchanged
-            if dst_path.exists()
-                && prev.db_len == db_len
-                && prev.db_mtime_ns == db_mtime_ns
-                && wal_frames >= prev.wal_frames
-                && wal_salt == prev.wal_salt
-                && wal_salt != [0u8; 8]
-            {
-                if merge_wal(&dst_path, &wal_path, key, prev.wal_frames).is_ok() {
-                    let new_stamp = DbStamp {
-                        db_len,
-                        db_mtime_ns,
-                        wal_len,
-                        wal_mtime_ns,
-                        wal_salt,
-                        wal_frames,
-                    };
-                    let _ = fs::write(&stamp_path, serde_json::to_string(&new_stamp).unwrap_or_default());
-                    return Ok((dst_path, true));
-                }
+    let old_stamp: Option<DbStamp> = fs::read_to_string(&stamp_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+
+    if let Some(prev) = &old_stamp {
+        if dst_path.exists()
+            && prev.db_len == db_len
+            && prev.db_mtime_ns == db_mtime_ns
+            && prev.wal_len == wal_len
+            && prev.wal_mtime_ns == wal_mtime_ns
+        {
+            return Ok((dst_path, false));
+        }
+        if dst_path.exists()
+            && prev.db_len == db_len
+            && prev.db_mtime_ns == db_mtime_ns
+            && wal_frames >= prev.wal_frames
+            && wal_salt == prev.wal_salt
+            && wal_salt != [0u8; 8]
+        {
+            if merge_wal(&dst_path, &wal_path, key, prev.wal_frames).is_ok() {
+                let new_stamp = DbStamp {
+                    db_len,
+                    db_mtime_ns,
+                    wal_len,
+                    wal_mtime_ns,
+                    wal_salt,
+                    wal_frames,
+                };
+                let _ = fs::write(&stamp_path, serde_json::to_string(&new_stamp).unwrap_or_default());
+                return Ok((dst_path, true));
             }
         }
-
-        // Full decrypt + WAL merge into temp file then atomic rename
-        let tmp_dst = self.cache_dir.join(format!("{safe_name}.tmp"));
-        decrypt_db_file(src_path, &tmp_dst, key)?;
-        let merged_frames = if wal_frames > 0 {
-            merge_wal(&tmp_dst, &wal_path, key, 0).unwrap_or(0)
-        } else {
-            0
-        };
-        fs::rename(&tmp_dst, &dst_path).map_err(|e| format!("rename decrypted db failed: {e}"))?;
-        let new_stamp = DbStamp {
-            db_len,
-            db_mtime_ns,
-            wal_len,
-            wal_mtime_ns,
-            wal_salt,
-            wal_frames: merged_frames,
-        };
-        let _ = fs::write(&stamp_path, serde_json::to_string(&new_stamp).unwrap_or_default());
-        Ok((dst_path, true))
     }
+
+    let tmp_dst = cache_dir.join(format!("{safe_name}.tmp"));
+    decrypt_db_file(src_path, &tmp_dst, key)?;
+    let merged_frames = if wal_frames > 0 {
+        merge_wal(&tmp_dst, &wal_path, key, 0).unwrap_or(0)
+    } else {
+        0
+    };
+    fs::rename(&tmp_dst, &dst_path).map_err(|e| format!("rename decrypted db failed: {e}"))?;
+    let new_stamp = DbStamp {
+        db_len,
+        db_mtime_ns,
+        wal_len,
+        wal_mtime_ns,
+        wal_salt,
+        wal_frames: merged_frames,
+    };
+    let _ = fs::write(&stamp_path, serde_json::to_string(&new_stamp).unwrap_or_default());
+    Ok((dst_path, true))
 }
 
 pub fn run_background_sync(
@@ -442,7 +451,7 @@ pub fn run_background_sync(
     }
 }
 
-fn normalize_keys(raw: &BTreeMap<String, String>) -> Result<HashMap<String, Vec<u8>>, String> {
+pub(crate) fn normalize_keys(raw: &BTreeMap<String, String>) -> Result<HashMap<String, Vec<u8>>, String> {
     let mut out = HashMap::new();
     for (k, v) in raw {
         let norm_key = k.replace('\\', "/").to_lowercase();

@@ -2,7 +2,7 @@ use crate::{
     events::EventStore,
     media,
     message_index::{self, Embeddings, Scope},
-    mcp_compat, mcp_incoming, mcp_metadata, mcp_scoped, mcp_send,
+    mcp_compat, mcp_incoming, mcp_metadata, mcp_moments, mcp_scoped, mcp_send,
     mcp_sync::{self, LiveSyncConfig},
     plugins::{AccountScope, Permission, Plugin, PluginKind},
     snapshot::Snapshot,
@@ -705,6 +705,13 @@ fn serve_archive(
                 for tool in media::TOOLS.iter().copied().filter(|tool| tool.permitted(&plugin)) {
                     tools.push(tool.definition(structured, scope));
                 }
+                if mcp_moments::permitted(&plugin) {
+                    for name in mcp_moments::TOOLS {
+                        if let Some(definition) = mcp_moments::definition(name, structured, scope) {
+                            tools.push(definition);
+                        }
+                    }
+                }
                 for name in mcp_compat::TOOLS.iter().copied() {
                     if name == mcp_scoped::STATUS && scope.is_some() {
                         continue;
@@ -869,6 +876,16 @@ fn call(
             return tool_error(id, "Archive is no longer available.");
         }
         return match media::call(tool, &parsed, store) {
+            Ok(value) => tool_result(id, value, structured, false),
+            Err(message) => tool_error(id, message),
+        };
+    }
+    if mcp_moments::TOOLS.contains(&name) {
+        if !mcp_moments::permitted(plugin) {
+            return error(id, -32602, "Unknown or ungranted tool.");
+        }
+        if !verify() { return tool_error(id, "Archive is no longer available."); }
+        return match mcp_moments::call(name, &args, store, scope) {
             Ok(value) => tool_result(id, value, structured, false),
             Err(message) => tool_error(id, message),
         };
@@ -1052,6 +1069,7 @@ mod tests {
                 Permission::AnalyticsProfiles,
                 Permission::SendPrepare,
                 Permission::SendRead,
+                Permission::MomentsMcpRead,
             ]
             .into_iter()
             .collect(),
@@ -1092,7 +1110,7 @@ mod tests {
     }
 
     #[test]
-    fn bridge_tools_list_reaches_41_and_prepare_never_delivers() {
+    fn bridge_tools_list_reaches_43_and_prepare_never_delivers() {
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("live");
         std::fs::create_dir(&live).unwrap();
@@ -1158,7 +1176,7 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(names.len(), 41, "{names:?}");
+        assert_eq!(names.len(), 43, "{names:?}");
         for required in [
             "send_wechat_message",
             "get_wechat_send_status",
@@ -1169,6 +1187,8 @@ mod tests {
             "list_campus_sources",
             "get_annual_report",
             "list_group_chat_profiles",
+            "search_moments",
+            "get_moment_media",
         ] {
             assert!(names.contains(&required), "{required} missing: {names:?}");
         }

@@ -16,6 +16,7 @@ mod mcp_incoming;
 mod mcp_metadata;
 mod mcp_compat;
 mod mcp_send;
+mod mcp_moments;
 pub mod mcp_sync;
 pub mod plugins;
 pub mod snapshot;
@@ -109,10 +110,11 @@ pub mod provider_manifest;
 pub mod qq_csv_import;
 pub mod eml_import;
 pub mod imap_fixture;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod imap_readonly;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod imap_readonly_import;
+pub mod email_local_sync;
+pub mod moments_local_sync;
 
 mod profile_lock;
 #[cfg(target_os = "linux")]

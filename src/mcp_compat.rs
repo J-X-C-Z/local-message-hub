@@ -829,14 +829,16 @@ fn status_item(db: &Connection, scope: &AccountScope, is_live: bool) -> Value {
     match status_rows(db, &scope.platform, &scope.account_id, has_index, 1) {
         Ok(mut rows) => {
             let counts = rows.pop();
-            status_json(
+            let mut value = status_json(
                 &scope.platform,
                 &scope.account_id,
                 counts.as_ref(),
                 is_live,
                 has_index,
                 index_error,
-            )
+            );
+            attach_sync_extension(db, &mut value);
+            value
         }
         Err(_) => status_json(
             &scope.platform,
@@ -846,6 +848,22 @@ fn status_item(db: &Connection, scope: &AccountScope, is_live: bool) -> Value {
             has_index,
             true,
         ),
+    }
+}
+
+fn attach_sync_extension(db: &Connection, item: &mut Value) {
+    let Some(object) = item.as_object_mut() else { return; };
+    let Some(platform) = object.get("platform").and_then(Value::as_str).map(str::to_owned) else { return; };
+    let Some(account) = object.get("account_id").and_then(Value::as_str).map(str::to_owned) else { return; };
+    if platform == "email" {
+        let value = crate::email_local_sync::status_for_account(db, &account)
+            .unwrap_or_else(|| json!({"configured": false, "state": "unconfigured"}));
+        object.insert("email_sync".into(), value);
+    }
+    if platform == "wechat" {
+        let value = crate::moments_local_sync::status_for_account(db, &account)
+            .unwrap_or_else(|| json!({"configured": false, "state": "unconfigured"}));
+        object.insert("moments_sync".into(), value);
     }
 }
 
@@ -1244,7 +1262,11 @@ fn get_source_status(
             index_error,
         ));
     }
-    Ok(json!({"items":items,"status_scope":"current_archive"}))
+    let mut output = json!({"items":items,"status_scope":"current_archive"});
+    if let Some(items) = output.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items { attach_sync_extension(&db, item); }
+    }
+    Ok(output)
 }
 
 fn list_imports(

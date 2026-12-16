@@ -364,11 +364,12 @@ pub fn dpapi_unprotect(ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, Str
         cb_data: 0,
         pb_data: std::ptr::null_mut(),
     };
+    let empty = entropy.is_empty();
     let ok = unsafe {
         CryptUnprotectData(
             &data_in,
             std::ptr::null_mut(),
-            &ent_blob,
+            if empty { std::ptr::null() } else { &ent_blob },
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             1, // CRYPTPROTECT_UI_FORBIDDEN

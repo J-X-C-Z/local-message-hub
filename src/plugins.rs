@@ -26,6 +26,8 @@ pub enum Permission {
     MomentsRead,
     #[serde(rename = "moments.export")]
     MomentsExport,
+    #[serde(rename = "moments.mcp.read")]
+    MomentsMcpRead,
     #[serde(rename = "mcp.discovery.read")]
     McpDiscovery,
     #[serde(rename = "mcp.sources.read")]
@@ -320,6 +322,13 @@ impl Plugins {
                 || grant.account_scope.as_ref().is_none_or(|scope|scope.platform!="wechat")) {
                 return Err(ConfigError::Invalid);
             }
+            if permissions.contains(&Permission::MomentsMcpRead)
+                && (!matches!(grant.kind, PluginKind::Tool | PluginKind::ScopedTool)
+                    || (grant.kind == PluginKind::ScopedTool
+                        && grant.account_scope.as_ref().is_none_or(|scope| scope.platform != "wechat")))
+            {
+                return Err(ConfigError::Invalid);
+            }
             if permissions.contains(&Permission::ExportPresets)
                 && (grant.kind!=PluginKind::Desktop || grant.account_scope.is_none()
                     || !permissions.contains(&Permission::Messages) || !permissions.contains(&Permission::MessageExport)) {
@@ -347,12 +356,14 @@ impl Plugins {
                         permissions.iter().any(|p| !matches!(p,
                             Permission::Messages | Permission::Media | Permission::McpSources | Permission::McpPrompts
                             | Permission::McpSync | Permission::SendPrepare | Permission::SendRead
+                            | Permission::MomentsMcpRead
                             | Permission::ImportsRead | Permission::AnnualReport | Permission::PairReport
                             | Permission::RelationshipRead | Permission::AnalyticsProfiles))
                             || (permissions.contains(&Permission::Media) && !permissions.contains(&Permission::Messages))
                             || (permissions.contains(&Permission::McpPrompts) && !permissions.contains(&Permission::Messages))
                             || ![Permission::Messages,Permission::McpSync,Permission::McpSources,
                                 Permission::SendPrepare,Permission::SendRead,Permission::ImportsRead,
+                                Permission::MomentsMcpRead,
                                 Permission::AnnualReport,Permission::PairReport,Permission::RelationshipRead,
                                 Permission::AnalyticsProfiles].iter().any(|p| permissions.contains(p))
                     }
@@ -809,7 +820,7 @@ mod tests {
             "conversations.read","messages.read","contacts.read","mcp.sync.run","media.read",
             "mcp.incoming.read","mcp.sources.read","campus.read","analytics.annual.read",
             "analytics.pair.read","analytics.relationships","analytics.profiles",
-            "imports.read","send.prepare","send.read"
+            "imports.read","send.prepare","send.read","moments.mcp.read"
         ])));
         assert!(!parses(json!(["mcp.sources.read"])));
         assert!(!parses(json!(["mcp.incoming.read"])));

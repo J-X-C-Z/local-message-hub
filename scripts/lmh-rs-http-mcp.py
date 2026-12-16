@@ -47,6 +47,7 @@ MEDIA_TOOLS = {
     "list_qq_forward_attachments",
     "get_wechat_source_media",
     "list_wechat_source_media",
+    "get_moment_media",
 }
 PRIVATE_MEDIA_KEYS = {
     "_media_url",
@@ -162,10 +163,14 @@ def _allowed_media_roots() -> list[Path]:
         home = Path(os.environ.get("USERPROFILE", str(Path.home())))
         roots = [
             home / "Documents" / "xwechat_files",
+            home / "Documents" / "WeFlow" / "sns_cache",
             home / "Documents" / "Tencent Files",
             home / "Documents" / "WXWork",
             MEDIA_CACHE.parent,
         ]
+        extra = os.environ.get("WECHAT_SNS_CACHE_DIR")
+        if extra:
+            roots.append(Path(extra))
     return roots
 
 

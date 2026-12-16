@@ -55,6 +55,7 @@
                 "media.live_imported.bytes.read",
                 "moments.read",
                 "moments.export",
+                "moments.mcp.read",
                 "contacts.read",
                 "events.read",
                 "messages.ingest",

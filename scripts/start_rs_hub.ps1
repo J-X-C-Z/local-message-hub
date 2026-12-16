@@ -107,12 +107,22 @@ function Ensure-Live {
     )
     if (Test-Path -LiteralPath $wechatCfg) {
         $cliArgs += @("--wechat-config", (Quote-Arg $wechatCfg))
+        $cliArgs += @("--moments-config", (Quote-Arg $wechatCfg))
     }
     if (Test-Path -LiteralPath $qqCfg) {
         $cliArgs += @("--qq-config", (Quote-Arg $qqCfg))
     }
     if (Test-Path -LiteralPath $wecomCfg) {
         $cliArgs += @("--wecom-config", (Quote-Arg $wecomCfg))
+    }
+    foreach ($emailCandidate in @(
+        (Join-Path $root ".data\email-sync.dpapi"),
+        (Join-Path $root ".data\email-sync.json")
+    )) {
+        if (Test-Path -LiteralPath $emailCandidate) {
+            $cliArgs += @("--email-config", (Quote-Arg $emailCandidate))
+            break
+        }
     }
 
     $child = Start-Process -FilePath $bin -ArgumentList $cliArgs -WorkingDirectory $root `

@@ -22,6 +22,8 @@ const LOCK_POLL: Duration = Duration::from_millis(25);
 static WECHAT_MUTEX: Mutex<()> = Mutex::new(());
 static QQ_MUTEX: Mutex<()> = Mutex::new(());
 static WECOM_MUTEX: Mutex<()> = Mutex::new(());
+static EMAIL_MUTEX: Mutex<()> = Mutex::new(());
+static MOMENTS_MUTEX: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Default, Debug)]
 pub struct LiveSyncConfig {
@@ -63,6 +65,9 @@ fn platform_mutex(platform: &str) -> &'static Mutex<()> {
     match platform {
         "wechat" => &WECHAT_MUTEX,
         "qq" => &QQ_MUTEX,
+        "wecom" => &WECOM_MUTEX,
+        "email" => &EMAIL_MUTEX,
+        "moments" => &MOMENTS_MUTEX,
         _ => &WECOM_MUTEX,
     }
 }

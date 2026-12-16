@@ -1,6 +1,7 @@
 //! Operator-invoked, explicitly pinned IMAP transport preview. No archive or scheduler.
 use crate::{eml_import::{MAX_FILE, canonical_account}, legacy_import::read_stable_source};
 use base64::{Engine, engine::general_purpose::STANDARD};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix::fs::{FileType, fstat};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned,
     pki_types::{CertificateDer, ServerName}};
@@ -23,6 +24,7 @@ const MAX_LOGIN: usize = 255;
 const MAX_SECRET: usize = 512;
 const MAX_CREDENTIAL_FRAME: usize = MAX_LOGIN + MAX_SECRET + 2;
 pub const MAX_EXPLICIT_UIDS:usize=8;
+pub(crate) const MAX_FETCH_FILE: usize = 8 * 1024 * 1024;
 const MAX_BATCH_RAW:usize=MAX_FILE;
 
 #[derive(Debug, thiserror::Error)]
@@ -35,12 +37,18 @@ pub enum Error {
     AccountScope,
     #[error("IMAP preview connection, deadline or TLS verification failed")]
     Transport,
+    #[error("IMAP transport timed out")]
+    Timeout,
     #[error("server rejected or does not support the selected authentication")]
     Authentication,
     #[error("IMAP response outside the supported read-only subset")]
     Protocol,
     #[error("IMAP UIDVALIDITY does not match the selected epoch")]
     Epoch,
+    #[error("IMAP message exceeds the configured byte limit")]
+    TooLarge,
+    #[error("IMAP response was truncated or incomplete")]
+    Truncated,
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -65,7 +73,7 @@ pub struct Preview {
 }
 
 impl Settings<'_> {
-    fn validate(&self) -> Result<()> {
+    fn validate_endpoint(&self) -> Result<()> {
         let host = self.hostname;
         if !(3..=253).contains(&host.len()) || !host.contains('.') || host.parse::<std::net::IpAddr>().is_ok()
             || !host.split('.').all(|label| (1..=63).contains(&label.len())
@@ -74,10 +82,18 @@ impl Settings<'_> {
             || self.endpoint.port() == 0 || self.endpoint.ip().is_unspecified()
             || self.endpoint.ip().is_multicast() || self.endpoint.ip() == std::net::Ipv4Addr::BROADCAST
             || matches!(self.endpoint, SocketAddr::V6(ip) if ip.scope_id() != 0 || ip.flowinfo() != 0)
-            || self.mailbox != "INBOX" || self.uidvalidity == 0 || self.uid == 0
+            || self.mailbox != "INBOX"
             || self.leaf_sha256.len() != 64 || !self.leaf_sha256.bytes().all(|b|
                 b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
+            return Err(Error::Config);
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.validate_endpoint()?;
+        if self.uidvalidity == 0 || self.uid == 0 {
             return Err(Error::Config);
         }
         Ok(())
@@ -89,6 +105,23 @@ struct Credentials {
     separator: usize,
 }
 impl Credentials {
+    #[allow(dead_code)]
+    fn from_parts(account: &str, password: &str) -> Result<Self> {
+        if !(1..=MAX_LOGIN).contains(&account.len()) || !canonical_account(account)
+            || !(1..=MAX_SECRET).contains(&password.len())
+            || !password.bytes().all(|b| (b' '..=b'~').contains(&b))
+        {
+            return Err(Error::Credentials);
+        }
+        let mut secret_frame = Zeroizing::new(Vec::with_capacity(account.len() + password.len() + 2));
+        secret_frame.extend_from_slice(account.as_bytes());
+        secret_frame.push(b'\n');
+        secret_frame.extend_from_slice(password.as_bytes());
+        secret_frame.push(b'\n');
+        Ok(Self { secret_frame, separator: account.len() })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn load() -> Result<Self> {
         let stdin = io::stdin();
         let mode = fstat(&stdin).map_err(|_| Error::Credentials)?.st_mode;
@@ -157,6 +190,15 @@ impl Write for DeadlineSocket {
 }
 
 fn transport(_: io::Error) -> Error { Error::Transport }
+fn transport_io(error: io::Error) -> Error {
+    if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
+        Error::Timeout
+    } else if error.kind() == io::ErrorKind::UnexpectedEof {
+        Error::Truncated
+    } else {
+        Error::Transport
+    }
+}
 
 type Tls = StreamOwned<ClientConnection, DeadlineSocket>;
 
@@ -183,7 +225,7 @@ fn connect(settings: &Settings<'_>) -> Result<(Tls, [u8; 32])> {
 
 fn line(reader: &mut impl BufRead) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_LINE + 3));
-    reader.take((MAX_LINE + 3) as u64).read_until(b'\n', &mut bytes).map_err(transport)?;
+    reader.take((MAX_LINE + 3) as u64).read_until(b'\n', &mut bytes).map_err(transport_io)?;
     let len = bytes.len().checked_sub(2).ok_or(Error::Protocol)?;
     if len > MAX_LINE || &bytes[len..] != b"\r\n" || !bytes[..len].iter().all(|b| (b' '..=b'~').contains(b)) {
         return Err(Error::Protocol);
@@ -197,7 +239,7 @@ fn text(bytes: &[u8]) -> Result<&str> {
 }
 
 fn send<S: Read + Write>(wire: &mut BufReader<S>, cmd: &[u8]) -> Result<()> {
-    wire.get_mut().write_all(cmd).and_then(|_| wire.get_mut().flush()).map_err(transport)
+    wire.get_mut().write_all(cmd).and_then(|_| wire.get_mut().flush()).map_err(transport_io)
 }
 
 /// Require an exact response tag and status token, without treating server
@@ -247,7 +289,8 @@ fn authenticate<S: Read + Write>(wire: &mut BufReader<S>, credentials: Credentia
     Ok(())
 }
 
-fn examine<S: Read + Write>(wire: &mut BufReader<S>, expected: u32) -> Result<u32> {
+fn examine_with_epoch<S: Read + Write>(wire: &mut BufReader<S>, expected: Option<u32>)
+    -> Result<(u32, u32)> {
     send(wire, b"a3 EXAMINE INBOX\r\n")?;
     let mut epoch = None;
     let mut exists = None;
@@ -258,15 +301,16 @@ fn examine<S: Read + Write>(wire: &mut BufReader<S>, expected: u32) -> Result<u3
             if !code(message).is_some_and(|c| c.eq_ignore_ascii_case("READ-ONLY")) {
                 return Err(Error::Protocol);
             }
-            if epoch != Some(expected) { return Err(Error::Epoch); }
-            return exists.filter(|&n| n > 0).ok_or(Error::Protocol);
+            let epoch = epoch.ok_or(Error::Protocol)?;
+            if expected.is_some_and(|expected| epoch != expected) { return Err(Error::Epoch); }
+            return Ok((epoch, exists.ok_or(Error::Protocol)?));
         }
         if let Some(message) = status(response, "*", "OK") {
             let code = code(message).ok_or(Error::Protocol)?;
             let (kind, data) = code.split_once(' ').ok_or(Error::Protocol)?;
             if kind.eq_ignore_ascii_case("UIDVALIDITY") {
                 let current = number(data, false).ok_or(Error::Protocol)?;
-                if current != expected { return Err(Error::Epoch); }
+                if expected.is_some_and(|expected| current != expected) { return Err(Error::Epoch); }
                 if epoch.replace(current).is_some() { return Err(Error::Protocol); }
             } else {
                 let allowed_numeric = ["UIDNEXT", "UNSEEN", "HIGHESTMODSEQ"]
@@ -299,7 +343,7 @@ fn flags(value: &str) -> bool {
 fn fetch_one<S: Read + Write>(wire: &mut BufReader<S>, tag:&str, uid: u32, exists: u32,
     max_bytes:usize, body: &mut impl Write) -> Result<usize>
 {
-    if max_bytes==0||max_bytes>MAX_FILE{return Err(Error::Protocol);}
+    if max_bytes==0||max_bytes>MAX_FETCH_FILE{return Err(Error::Protocol);}
     send(wire, format!("{tag} UID FETCH {uid} (UID RFC822.SIZE BODY.PEEK[]<0.{}>)\r\n", max_bytes + 1).as_bytes())?;
     let bytes = line(wire)?;
     let response = text(&bytes)?;
@@ -314,12 +358,15 @@ fn fetch_one<S: Read + Write>(wire: &mut BufReader<S>, tag:&str, uid: u32, exist
         return Err(Error::Protocol);
     }
     let size = fields.next().and_then(|s| number(s, false)).ok_or(Error::Protocol)? as usize;
-    if size > max_bytes || !fields.next().is_some_and(|s| s.eq_ignore_ascii_case("BODY[]<0>")) {
+    if size > max_bytes || size > MAX_FETCH_FILE {
+        return Err(Error::TooLarge);
+    }
+    if !fields.next().is_some_and(|s| s.eq_ignore_ascii_case("BODY[]<0>")) {
         return Err(Error::Protocol);
     }
     let literal = fields.next().and_then(|v| v.strip_prefix('{')?.strip_suffix('}'))
         .and_then(|v| number(v, false)).ok_or(Error::Protocol)? as usize;
-    if literal != size || fields.next().is_some() { return Err(Error::Protocol); }
+    if literal != size || fields.next().is_some() { return Err(Error::Truncated); }
 
     // The caller supplies either a discard sink or a bounded in-memory buffer.
     // No wire event can choose a path or write to an archive.
@@ -327,11 +374,11 @@ fn fetch_one<S: Read + Write>(wire: &mut BufReader<S>, tag:&str, uid: u32, exist
     let mut remaining = literal;
     while remaining != 0 {
         let step = remaining.min(scratch.len());
-        wire.read_exact(&mut scratch[..step]).map_err(transport)?;
+        wire.read_exact(&mut scratch[..step]).map_err(transport_io)?;
         body.write_all(&scratch[..step]).map_err(transport)?;
         remaining -= step;
     }
-    if line(wire)?.as_slice() != b")" { return Err(Error::Protocol); }
+    if line(wire)?.as_slice() != b")" { return Err(Error::Truncated); }
     let complete = line(wire)?;
     if !status(text(&complete)?, tag, "OK").is_some_and(|s| !s.starts_with('[')) {
         return Err(Error::Protocol);
@@ -342,6 +389,7 @@ fn fetch_one<S: Read + Write>(wire: &mut BufReader<S>, tag:&str, uid: u32, exist
 type Fetched = (usize, Option<Zeroizing<String>>, [u8; 32]);
 type Session = (BufReader<Tls>, Option<Zeroizing<String>>, [u8; 32],u32);
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn start_selected_session(settings:&Settings<'_>,expected_account:Option<&str>)->Result<Session> {
     settings.validate()?;
     let credentials = Credentials::load()?;
@@ -355,7 +403,8 @@ fn start_selected_session(settings:&Settings<'_>,expected_account:Option<&str>)-
     let (tls, ca_hash) = connect(settings)?;
     let mut wire = BufReader::new(tls);
     authenticate(&mut wire, credentials)?;
-    let exists = examine(&mut wire, settings.uidvalidity)?;
+    let (_, exists) = examine_with_epoch(&mut wire, Some(settings.uidvalidity))?;
+    if exists == 0 { return Err(Error::Protocol); }
     Ok((wire,account,ca_hash,exists))
 }
 
@@ -369,6 +418,7 @@ fn logout<S:Read+Write>(wire:&mut BufReader<S>,tag:&str)->Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn fetch_from_private_stdin(settings: &Settings<'_>, expected_account: Option<&str>,
     body: &mut impl Write) -> Result<Fetched>
 {
@@ -378,15 +428,18 @@ fn fetch_from_private_stdin(settings: &Settings<'_>, expected_account: Option<&s
     Ok((octets, account, ca_hash))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn valid_uid_selection(uids:&[u32],previous:u32)->bool {
     (2..=MAX_EXPLICIT_UIDS).contains(&uids.len()) && uids[0]>previous
         && uids.windows(2).all(|pair|pair[0]<pair[1])
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 type ExplicitBatch = (Zeroizing<String>, [u8; 32], Vec<Zeroizing<Vec<u8>>>);
 
 /// One pinned TLS session with exactly the supplied, validated UID sequence.
 /// Refuse an oversized literal before copying any of it into an item buffer.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn fetch_explicit_batch(settings:&Settings<'_>,expected_account:&str,uids:&[u32])
     ->Result<ExplicitBatch> {
     if !valid_uid_selection(uids,0)||uids.first().copied()!=Some(settings.uid) {return Err(Error::Config);}
@@ -406,6 +459,7 @@ pub(crate) fn fetch_explicit_batch(settings:&Settings<'_>,expected_account:&str,
     Ok((account.ok_or(Error::AccountScope)?,ca_hash,bodies))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn fetch_for_import(settings: &Settings<'_>, expected_account: &str,
     body: &mut Zeroizing<Vec<u8>>) -> Result<(Zeroizing<String>, [u8; 32])>
 {
@@ -414,8 +468,191 @@ pub(crate) fn fetch_for_import(settings: &Settings<'_>, expected_account: &str,
     Ok((account.ok_or(Error::AccountScope)?, ca_hash))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn preview_from_private_stdin(settings: &Settings<'_>) -> Result<Preview> {
     let (octets, _, _) = fetch_from_private_stdin(settings, None, &mut io::sink())?;
     Ok(Preview { mode: "imap-readonly-preview", uidvalidity: settings.uidvalidity,
         uid: settings.uid, octets, archive_written: false })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct Pipe {
+        reads: Cursor<Vec<u8>>,
+        writes: Vec<u8>,
+    }
+    impl Read for Pipe {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.reads.read(buffer)
+        }
+    }
+    impl Write for Pipe {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.writes.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn uid_search_uses_bounded_range_and_filters_stale_low_uid() {
+        let mut pipe = Pipe {
+            reads: Cursor::new(b"* SEARCH 1 2 3 5 7\r\na4 OK SEARCH completed\r\n".to_vec()),
+            writes: Vec::new(),
+        };
+        let mut wire = BufReader::new(pipe);
+        let uids = search_after(&mut wire, "a4", 2, 2).unwrap();
+        assert_eq!(uids, vec![3, 5]);
+        assert_eq!(wire.get_ref().writes, b"a4 UID SEARCH UID 3:*\r\n");
+    }
+
+    #[test]
+    fn uid_search_accepts_large_provider_line_but_rejects_oversized_response() {
+        let mut large = b"* SEARCH".to_vec();
+        for uid in 1..=1000u32 {
+            large.extend_from_slice(format!(" {uid}").as_bytes());
+        }
+        large.extend_from_slice(b"\r\na4 OK done\r\n");
+        let mut wire = BufReader::new(Pipe { reads: Cursor::new(large), writes: Vec::new() });
+        let uids = search_after(&mut wire, "a4", 10, 5).unwrap();
+        assert_eq!(uids, vec![11, 12, 13, 14, 15]);
+
+        let mut huge = Vec::from(b"* SEARCH 1".as_slice());
+        huge.extend(std::iter::repeat(b' ').take(MAX_SEARCH_LINE + 10));
+        let mut wire = BufReader::new(Pipe { reads: Cursor::new(huge), writes: Vec::new() });
+        assert!(matches!(search_after(&mut wire, "a4", 0, 5), Err(Error::Protocol)));
+    }
+
+    #[test]
+    fn fetch_classifies_oversize_and_literal_truncation_before_copying() {
+        let mut too_large = BufReader::new(Pipe {
+            reads: Cursor::new(
+                b"* 1 FETCH (UID 9 RFC822.SIZE 9000000 BODY[]<0>{9000000}\r\n".to_vec()
+            ),
+            writes: Vec::new(),
+        });
+        assert!(matches!(
+            fetch_one(&mut too_large, "a4", 9, 1, MAX_FETCH_FILE, &mut io::sink()),
+            Err(Error::TooLarge)
+        ));
+        let mut truncated = BufReader::new(Pipe {
+            reads: Cursor::new(
+                b"* 1 FETCH (UID 9 RFC822.SIZE 10 BODY[]<0> {5}\r\n".to_vec()
+            ),
+            writes: Vec::new(),
+        });
+        assert!(matches!(
+            fetch_one(&mut truncated, "a4", 9, 1, 100, &mut io::sink()),
+            Err(Error::Truncated)
+        ));
+    }
+}
+
+const MAX_SEARCH_LINES: usize = 8;
+const MAX_SEARCH_RESULTS: usize = 256;
+const MAX_SEARCH_LINE: usize = 64 * 1024;
+
+fn search_line(reader: &mut impl BufRead) -> Result<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(1024));
+    reader.take((MAX_SEARCH_LINE + 3) as u64).read_until(b'\n', &mut bytes).map_err(transport_io)?;
+    let len = bytes.len().checked_sub(2).ok_or(Error::Protocol)?;
+    if len > MAX_SEARCH_LINE || &bytes[len..] != b"\r\n"
+        || !bytes[..len].iter().all(|b| (b' '..=b'~').contains(b))
+    {
+        return Err(Error::Protocol);
+    }
+    bytes.truncate(len);
+    Ok(bytes)
+}
+
+fn parse_search_line(response: &str, after: u32, limit: usize, out: &mut Vec<u32>) -> Result<()> {
+    let Some(data) = status(response, "*", "SEARCH") else { return Err(Error::Protocol); };
+    if data.trim().is_empty() { return Ok(()); }
+    for token in data.split_ascii_whitespace() {
+        let uid = number(token, false).ok_or(Error::Protocol)?;
+        if uid > after && out.len() < limit {
+            out.push(uid);
+        }
+    }
+    Ok(())
+}
+
+fn search_after<S: Read + Write>(wire: &mut BufReader<S>, tag: &str, after: u32,
+    limit: usize) -> Result<Vec<u32>> {
+    if limit == 0 || limit > MAX_SEARCH_RESULTS { return Err(Error::Config); }
+    if after == u32::MAX { return Ok(Vec::new()); }
+    send(wire, format!("{tag} UID SEARCH UID {}:*\r\n", after + 1).as_bytes())?;
+    let mut found = Vec::new();
+    for _ in 0..MAX_SEARCH_LINES {
+        let line = search_line(wire)?;
+        let response = text(&line)?;
+        if let Some(message) = status(response, tag, "OK") {
+            if message.starts_with('[') { return Err(Error::Protocol); }
+            found.sort_unstable();
+            found.dedup();
+            found.truncate(limit);
+            return Ok(found);
+        }
+        parse_search_line(response, after, limit, &mut found)?;
+    }
+    Err(Error::Protocol)
+}
+
+/// One pinned, read-only IMAP session used by the native Email synchronizer.
+/// Only EXAMINE, UID SEARCH and bounded UID FETCH with BODY.PEEK are emitted.
+pub(crate) struct MailboxSession {
+    wire: BufReader<Tls>,
+    exists: u32,
+    uidvalidity: u32,
+    next_tag: u32,
+    ca_hash: [u8; 32],
+}
+
+impl MailboxSession {
+    pub(crate) fn open(settings: &Settings<'_>, account: &str, password: &str)
+        -> Result<Self>
+    {
+        settings.validate_endpoint()?;
+        if !canonical_account(account) { return Err(Error::AccountScope); }
+        let credentials = Credentials::from_parts(account, password)?;
+        let (tls, ca_hash) = connect(settings)?;
+        let mut wire = BufReader::new(tls);
+        authenticate(&mut wire, credentials)?;
+        let (uidvalidity, exists) = examine_with_epoch(&mut wire, None)?;
+        Ok(Self { wire, exists, uidvalidity, next_tag: 4, ca_hash })
+    }
+
+    pub(crate) fn uidvalidity(&self) -> u32 { self.uidvalidity }
+    pub(crate) fn exists(&self) -> u32 { self.exists }
+    pub(crate) fn ca_hash(&self) -> [u8; 32] { self.ca_hash }
+
+    pub(crate) fn search_after(&mut self, after: u32, limit: usize) -> Result<Vec<u32>> {
+        let tag = format!("a{}", self.next_tag);
+        self.next_tag = self.next_tag.saturating_add(1);
+        search_after(&mut self.wire, &tag, after, limit)
+    }
+
+    pub(crate) fn fetch_uid(&mut self, uid: u32, max_bytes: usize) -> Result<Zeroizing<Vec<u8>>> {
+        if uid == 0 { return Err(Error::Config); }
+        if max_bytes == 0 || max_bytes > MAX_FETCH_FILE { return Err(Error::Config); }
+        let tag = format!("a{}", self.next_tag);
+        self.next_tag = self.next_tag.saturating_add(1);
+        let mut body = Zeroizing::new(Vec::new());
+        let used = fetch_one(&mut self.wire, &tag, uid, self.exists, max_bytes, &mut *body)?;
+        if used != body.len() { return Err(Error::Truncated); }
+        Ok(body)
+    }
+
+    pub(crate) fn raw_logout(&mut self) -> Result<()> {
+        let tag = format!("a{}", self.next_tag);
+        self.next_tag = self.next_tag.saturating_add(1);
+        logout(&mut self.wire, &tag)
+    }
+
+    pub(crate) fn logout(mut self) -> Result<()> {
+        self.raw_logout()
+    }
 }

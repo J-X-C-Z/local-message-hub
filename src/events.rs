@@ -900,6 +900,18 @@ impl EventStore {
         self.ingest_with_policy(crate::eml_import::PRODUCER,request,true,false,None,None)
     }
 
+    pub(crate) fn import_email_live(&self, request: IngestRequest, scope: &AccountScope,
+        advance: &crate::email_local_sync::EmailAdvance) -> Result<IngestReceipt> {
+        if scope.platform != "email" || request.messages.len() != 1
+            || !request.matches_account(scope)
+            || !advance.matches_account(&scope.account_id)
+        {
+            return Err(EventError::BadRequest("email live scope mismatch"));
+        }
+        self.ingest_with_policy(crate::eml_import::PRODUCER, request, true, false,
+            Some(scope), Some(Progress::EmailLive(advance)))
+    }
+
     pub(crate) fn import_imap_fixture(&self, request: IngestRequest, advance:&crate::imap_fixture::Advance)
         -> Result<IngestReceipt> {
         self.ingest_with_policy(crate::eml_import::PRODUCER,request,true,false,None,
@@ -985,6 +997,7 @@ impl EventStore {
                 }
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if let Some(Progress::ReadonlyImap(advance))=progress { advance.verify_receipt(&tx)?; }
+                if let Some(Progress::EmailLive(advance))=progress { advance.verify_receipt(&tx)?; }
                 if let Some(Progress::WecomSync(advance))=progress { advance.verify_retry(&tx)?; }
                 #[cfg(target_os="linux")]
                 if let Some(Progress::WechatClaim(claim))=progress { claim.verify_retry(&tx)?; }
@@ -1011,6 +1024,7 @@ impl EventStore {
         if let Some(Progress::Imap(advance))=progress { advance.check(&tx,true)?; }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(Progress::ReadonlyImap(advance))=progress { advance.check(&tx,true)?; }
+        if let Some(Progress::EmailLive(advance))=progress { advance.check(&tx,true)?; }
         if let Some(Progress::WecomSync(advance))=progress { advance.check(&tx,true)?; }
         #[cfg(target_os="linux")]
         if let Some(Progress::WechatClaim(claim))=progress { claim.check(&tx,true)?; }
@@ -1084,6 +1098,7 @@ impl EventStore {
         if let Some(Progress::Imap(advance))=progress { advance.record(&tx)?; }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(Progress::ReadonlyImap(advance))=progress { advance.record(&tx)?; }
+        if let Some(Progress::EmailLive(advance))=progress { advance.record(&tx)?; }
         if let Some(Progress::WecomSync(advance))=progress { advance.record(&tx)?; }
         #[cfg(target_os="linux")]
         if let Some(Progress::WechatClaim(claim))=progress { claim.record(&tx)?; }
@@ -1215,6 +1230,7 @@ enum Progress<'a> {
     WechatClaim(&'a crate::wechat_detached::ClaimedBatch),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     ReadonlyImap(&'a crate::imap_readonly_import::Advance),
+    EmailLive(&'a crate::email_local_sync::EmailAdvance),
 }
 
 fn scoped_producer(plugin_id: &str, scope: &AccountScope) -> Result<String> {

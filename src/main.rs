@@ -131,6 +131,8 @@ struct Config {
     wechat_config: Option<PathBuf>,
     qq_config: Option<PathBuf>,
     wecom_config: Option<PathBuf>,
+    email_config: Option<PathBuf>,
+    moments_config: Option<PathBuf>,
     embedding_model: Option<PathBuf>,
     webui_dir: Option<PathBuf>,
 }
@@ -149,6 +151,8 @@ fn parse(mode: Mode, mut args: impl Iterator<Item = OsString>) -> io::Result<Con
     let mut wechat_config = None;
     let mut qq_config = None;
     let mut wecom_config = None;
+    let mut email_config = None;
+    let mut moments_config = None;
     let mut embedding_model = None;
     let mut webui_dir = None;
     while let Some(key) = args.next() {
@@ -177,6 +181,12 @@ fn parse(mode: Mode, mut args: impl Iterator<Item = OsString>) -> io::Result<Con
             }
             Some("--wecom-config") if matches!(mode, Mode::Http | Mode::Mcp) && wecom_config.is_none() => {
                 wecom_config = Some(PathBuf::from(value));
+            }
+            Some("--email-config") if matches!(mode, Mode::Http | Mode::Mcp) && email_config.is_none() => {
+                email_config = Some(PathBuf::from(value));
+            }
+            Some("--moments-config") if matches!(mode, Mode::Http | Mode::Mcp) && moments_config.is_none() => {
+                moments_config = Some(PathBuf::from(value));
             }
             Some("--embedding-model") if mode == Mode::Mcp && embedding_model.is_none() => {
                 embedding_model = Some(PathBuf::from(value));
@@ -213,6 +223,12 @@ fn parse(mode: Mode, mut args: impl Iterator<Item = OsString>) -> io::Result<Con
     if wecom_config.is_some() && !matches!(&archive, Some(ArchiveConfig::Live(_))) {
         return Err(invalid(USAGE));
     }
+    if email_config.is_some() && !matches!(&archive, Some(ArchiveConfig::Live(_))) {
+        return Err(invalid(USAGE));
+    }
+    if moments_config.is_some() && !matches!(&archive, Some(ArchiveConfig::Live(_))) {
+        return Err(invalid(USAGE));
+    }
     if embedding_model.is_some() && !matches!(&archive, Some(ArchiveConfig::Live(_))) {
         return Err(invalid(USAGE));
     }
@@ -228,6 +244,8 @@ fn parse(mode: Mode, mut args: impl Iterator<Item = OsString>) -> io::Result<Con
         wechat_config,
         qq_config,
         wecom_config,
+        email_config,
+        moments_config,
         embedding_model,
         webui_dir,
     })
@@ -243,6 +261,8 @@ async fn run_http(
     wechat_config: Option<PathBuf>,
     qq_config: Option<PathBuf>,
     wecom_config: Option<PathBuf>,
+    email_config: Option<PathBuf>,
+    moments_config: Option<PathBuf>,
     webui_dir: Option<PathBuf>,
 ) -> Result<(), Box<dyn Error>> {
     let listener =
@@ -307,6 +327,34 @@ async fn run_http(
                             wc_cfg,
                             wc_dir,
                             wc_events,
+                            std::time::Duration::from_secs(3),
+                        );
+                    })?;
+            }
+            if let Some(email_cfg) = email_config {
+                let email_events = events.clone();
+                let email_dir = directory.clone();
+                std::thread::Builder::new()
+                    .name("email-local-sync".to_string())
+                    .spawn(move || {
+                        local_message_hub_rs::email_local_sync::run_background_sync(
+                            email_cfg,
+                            email_dir,
+                            email_events,
+                            std::time::Duration::from_secs(30),
+                        );
+                    })?;
+            }
+            if let Some(moments_cfg) = moments_config {
+                let moments_events = events.clone();
+                let moments_dir = directory.clone();
+                std::thread::Builder::new()
+                    .name("moments-local-sync".to_string())
+                    .spawn(move || {
+                        local_message_hub_rs::moments_local_sync::run_background_sync(
+                            moments_cfg,
+                            moments_dir,
+                            moments_events,
                             std::time::Duration::from_secs(3),
                         );
                     })?;
@@ -1103,7 +1151,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
             desktop_launcher::private_grants(&config.grants)?;
             let plugins = Plugins::load(config.grants)?;
             tokio::runtime::Builder::new_multi_thread().enable_all().build()?
-                .block_on(run_http(config.port,config.archive,plugins,true,None,live_owner,config.wechat_config,config.qq_config,config.wecom_config,config.webui_dir))?;
+                .block_on(run_http(config.port,config.archive,plugins,true,None,live_owner,config.wechat_config,config.qq_config,config.wecom_config,config.email_config,config.moments_config,config.webui_dir))?;
         }
         #[cfg(target_os="linux")]
         Some("serve-mcp-http") => {
@@ -1178,8 +1226,70 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
                 tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()?
-                    .block_on(run_http(config.port, config.archive, plugins, false, config.live_imported_media_link, None, config.wechat_config, config.qq_config, config.wecom_config, config.webui_dir))?;
+                    .block_on(run_http(config.port, config.archive, plugins, false, config.live_imported_media_link, None, config.wechat_config, config.qq_config, config.wecom_config, config.email_config, config.moments_config, config.webui_dir))?;
             }
+        }
+        Some("sync-email") => {
+            let (mut live_dir, mut email_cfg) = (None, None);
+            while let Some(key) = args.next() {
+                let value = args.next().ok_or_else(|| invalid(USAGE))?;
+                match key.to_str() {
+                    Some("--live") if live_dir.is_none() => live_dir = Some(PathBuf::from(value)),
+                    Some("--email-config") if email_cfg.is_none() => email_cfg = Some(PathBuf::from(value)),
+                    _ => return Err(invalid(USAGE).into()),
+                }
+            }
+            let live_dir = live_dir.ok_or_else(|| invalid(USAGE))?;
+            let email_cfg = email_cfg.ok_or_else(|| invalid(USAGE))?;
+            let events = EventStore::open(&live_dir)?;
+            let report = local_message_hub_rs::email_local_sync::sync_once(&events, &email_cfg)
+                .map_err(io::Error::other)?;
+            println!("{}", serde_json::to_string(&report)?);
+        }
+        Some("sync-moments") => {
+            let (mut live_dir, mut moments_cfg, mut cache_dir) = (None, None, None);
+            while let Some(key) = args.next() {
+                let value = args.next().ok_or_else(|| invalid(USAGE))?;
+                match key.to_str() {
+                    Some("--live") if live_dir.is_none() => live_dir = Some(PathBuf::from(value)),
+                    Some("--wechat-config" | "--moments-config") if moments_cfg.is_none() => {
+                        moments_cfg = Some(PathBuf::from(value));
+                    }
+                    Some("--sns-cache-dir") if cache_dir.is_none() => cache_dir = Some(PathBuf::from(value)),
+                    _ => return Err(invalid(USAGE).into()),
+                }
+            }
+            let live_dir = live_dir.ok_or_else(|| invalid(USAGE))?;
+            let moments_cfg = moments_cfg.ok_or_else(|| invalid(USAGE))?;
+            if let Some(cache_dir) = cache_dir {
+                // SAFETY: invoked only by the single-shot operator CLI before any threads start.
+                unsafe { std::env::set_var("WECHAT_SNS_CACHE_DIR", cache_dir); }
+            }
+            let events = EventStore::open(&live_dir)?;
+            let stats = local_message_hub_rs::moments_local_sync::sync_sns_once(
+                &events, &moments_cfg, &live_dir, 100_000,
+            ).map_err(io::Error::other)?;
+            println!("{}", serde_json::to_string(&stats)?);
+        }
+        Some(command @ ("preview-moments-legacy" | "import-moments-legacy")) => {
+            let mut take = |name: &str| args.next().filter(|key| key == name)
+                .and_then(|_| args.next()).ok_or_else(|| invalid(USAGE));
+            let source = PathBuf::from(take("--source")?);
+            let directory = PathBuf::from(take("--directory")?);
+            let account = take("--account")?.into_string().map_err(|_| invalid(USAGE))?;
+            let output = if command == "import-moments-legacy" {
+                let confirmation = take("--confirm")?.into_string().map_err(|_| invalid(USAGE))?;
+                if args.next().is_some() { return Err(invalid(USAGE).into()); }
+                serde_json::to_string(&local_message_hub_rs::moments_local_sync::legacy::commit_legacy(
+                    &source, &directory, &account, &confirmation,
+                ).map_err(io::Error::other)?)?
+            } else {
+                if args.next().is_some() { return Err(invalid(USAGE).into()); }
+                serde_json::to_string(&local_message_hub_rs::moments_local_sync::legacy::preview_legacy(
+                    &source, &directory, &account,
+                ).map_err(io::Error::other)?)?
+            };
+            println!("{output}");
         }
         Some("sync-qq") => {
             let (mut live_dir, mut qq_cfg) = (None, None);

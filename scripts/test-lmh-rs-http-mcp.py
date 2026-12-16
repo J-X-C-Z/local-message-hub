@@ -340,6 +340,34 @@ class BridgeMediaTests(unittest.TestCase):
             finally:
                 BRIDGE.MAX_SERVED_MEDIA = previous
 
+    def test_moment_media_tool_issues_download_url_and_strips_local_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            BRIDGE.MEDIA_ROOTS = [Path(directory)]
+            image = Path(directory) / "moment.jpg"
+            image.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 60)
+            value = {
+                "items": [{
+                    "id": "p1:0", "message_id": "p1:0", "post_id": "p1",
+                    "media_index": 0, "type": "image",
+                    "_media_url": str(image),
+                    "_extra": {"local_path": str(image)},
+                    "media": {"kind": "image", "available": True, "mime_type": "image/jpeg", "size": 64},
+                }],
+                "total": 1,
+                "tool": "get_moment_media",
+            }
+            result = {
+                "content": [{"type": "text", "text": json.dumps(value)}],
+                "structuredContent": value,
+                "isError": False,
+            }
+            BRIDGE.enrich_media_result(result, "https://hub.example", 60, "get_moment_media")
+            item = result["structuredContent"]["items"][0]
+            self.assertNotIn("_media_url", item)
+            self.assertNotIn("_extra", item)
+            self.assertNotIn(str(image), json.dumps(result["structuredContent"]))
+            self.assertTrue(item["media"]["download_url"].startswith("https://hub.example/media/"))
+
     def test_missing_wechat_key_is_explicit_and_does_not_leak_locator(self):
         with tempfile.TemporaryDirectory() as directory:
             BRIDGE.MEDIA_ROOTS = [Path(directory)]
