@@ -322,7 +322,7 @@ fn connect(path: &Path, read_write: bool) -> Result<Connection> {
         rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
         2 * 1024 * 1024,
     );
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(15);
     sql.progress_handler(2048, Some(move || Instant::now() >= deadline));
     if !read_write {
         sql.pragma_update(None, "query_only", true)?;
