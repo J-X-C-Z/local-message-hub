@@ -354,6 +354,10 @@ impl Store {
     }
 
     pub(crate) fn connection(&self) -> Result<Connection> {
+        self.connection_with_budget(Duration::from_secs(3))
+    }
+
+    fn connection_with_budget(&self, budget: Duration) -> Result<Connection> {
         let db = match &self.location {
             StoreLocation::Snapshot(uri) => Connection::open_with_flags(
                 uri,
@@ -369,10 +373,10 @@ impl Store {
             let app_id: i64=db.pragma_query_value(None,"application_id",|row| row.get(0))?;
             if app_id != 0 { return Err(StoreError::Schema); }
         }
-        Self::configure_reader(db)
+        Self::configure_reader(db, budget)
     }
 
-    fn configure_reader(db: Connection) -> Result<Connection> {
+    fn configure_reader(db: Connection, budget: Duration) -> Result<Connection> {
         db.busy_timeout(Duration::from_millis(500))?;
         db.pragma_update(None, "query_only", true)?;
         db.pragma_update(None, "trusted_schema", false)?;
@@ -382,13 +386,13 @@ impl Store {
         );
         // This deadline interrupts an expensive SELECT, including work to find matching
         // rows. The callback lives only for this connection/request.
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + budget;
         db.progress_handler(2048, Some(move || Instant::now() >= deadline));
         Ok(db)
     }
 
     pub fn status(&self) -> Result<Value> {
-        let db = self.connection()?;
+        let db = self.connection_with_budget(Duration::from_secs(12))?;
         let schema_version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if schema_version != SCHEMA_VERSION {
             return Err(StoreError::Schema);
@@ -605,13 +609,13 @@ impl Store {
         {
             return Err(bad("exact legacy message conversation required"));
         }
-        Self::message_page_in(Self::configure_reader(db)?, q, true, false,
+        Self::message_page_in(Self::configure_reader(db, Duration::from_secs(3))?, q, true, false,
             Some((archive, grant_id, RowPageLane::Guarded(GuardedV9Page::Messages))), false, None)
     }
 
     /// Fixed existing reader policy for the guarded cookie-browser route.
     pub(crate) fn messages_on(db: Connection, q: &Query) -> Result<Value> {
-        Self::message_page_in(Self::configure_reader(db)?, q, true, false, None, false, None)
+        Self::message_page_in(Self::configure_reader(db, Duration::from_secs(3))?, q, true, false, None, false, None)
     }
 
     fn message_page(&self, q: &Query, scoped: bool) -> Result<Value> {
@@ -836,7 +840,7 @@ impl Store {
 
     /// Guarded caller supplies a freshly verified reader for this request.
     pub(crate) fn legacy_context_on(db: Connection, q: ContextQuery) -> Result<Option<Value>> {
-        Self::legacy_context_in(Self::configure_reader(db)?, q)
+        Self::legacy_context_in(Self::configure_reader(db, Duration::from_secs(3))?, q)
     }
 
     fn legacy_context_in(mut db: Connection, mut q: ContextQuery) -> Result<Option<Value>> {

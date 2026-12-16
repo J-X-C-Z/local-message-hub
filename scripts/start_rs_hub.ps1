@@ -201,7 +201,7 @@ function Update-IncrementalIndex {
     }
     $token = (Get-Content -LiteralPath $desktopTokenFile -Raw).Trim()
     try {
-        $raw = (& curl.exe --noproxy "*" --fail -sS -m 10 `
+        $raw = (& curl.exe --noproxy "*" --fail -sS -m 20 `
             -H "Authorization: Bearer $token" http://127.0.0.1:8766/api/v1/status `
             2>$null | Out-String).Trim()
     } catch {
