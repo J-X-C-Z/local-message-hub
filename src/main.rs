@@ -1147,19 +1147,21 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
                             "MCP tool plugin not authorized",
                         )
                     })?;
-                let live_tool = plugin.permissions.contains(&Permission::McpIncoming)
-                    || plugin.permissions.contains(&Permission::McpConversationNote);
+                let exclusive_live_tool = plugin.kind == PluginKind::ScopedTool
+                    && plugin.permissions.len() == 1
+                    && (plugin.permissions.contains(&Permission::McpIncoming)
+                        || plugin.permissions.contains(&Permission::McpConversationNote));
                 match config.archive {
-                    ArchiveConfig::Snapshot(path) if !live_tool => {
+                    ArchiveConfig::Snapshot(path) if !exclusive_live_tool => {
                         let snapshot = Snapshot::open(path)?;
                         let store = Store::open(snapshot.path())?;
                         mcp::serve(io::stdin().lock(),io::stdout().lock(),snapshot,store,plugin)?;
                     }
-                    ArchiveConfig::Live(path) if live_tool && plugin.kind == PluginKind::ScopedTool => {
+                    ArchiveConfig::Live(path) if exclusive_live_tool => {
                         let events = EventStore::open(&path)?;
                         mcp::serve_live(io::stdin().lock(),io::stdout().lock(),events,plugin)?;
                     }
-                    ArchiveConfig::Live(path) if !live_tool => {
+                    ArchiveConfig::Live(path) if !exclusive_live_tool => {
                         let events = EventStore::open(&path)?;
                         let store = Store::open_live(events.clone())?;
                         let sync_config = local_message_hub_rs::mcp_sync::LiveSyncConfig {
