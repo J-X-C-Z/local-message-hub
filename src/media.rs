@@ -494,7 +494,10 @@ fn safe_file_name(name: &str) -> String {
 }
 
 #[derive(Clone)]
-pub(crate) struct WeChatImageKey([u8; 16]);
+pub(crate) struct WeChatImageKey {
+    key: [u8; 16],
+    xor: u8,
+}
 
 impl WeChatImageKey {
     pub(crate) fn from_env() -> Result<Option<Self>, &'static str> {
@@ -515,12 +518,25 @@ impl WeChatImageKey {
             return Err("wechat_image_key_invalid");
         };
         let key: [u8; 16] = bytes.try_into().map_err(|_| "wechat_image_key_invalid")?;
-        Ok(Some(Self(key)))
+        let xor = match std::env::var("LMH_WECHAT_IMAGE_XOR") {
+            Ok(value) if !value.trim().is_empty() => {
+                let value = value.trim();
+                let parsed = if let Some(hex) = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+                    u8::from_str_radix(hex, 16).ok()
+                } else {
+                    value.parse::<u8>().ok()
+                };
+                parsed.ok_or("wechat_image_key_invalid")?
+            }
+            Ok(_) | Err(std::env::VarError::NotPresent) => 0x88,
+            Err(std::env::VarError::NotUnicode(_)) => return Err("wechat_image_key_invalid"),
+        };
+        Ok(Some(Self { key, xor }))
     }
 
     #[cfg(test)]
     fn for_test(key: &[u8; 16]) -> Self {
-        Self(*key)
+        Self { key: *key, xor: 0x88 }
     }
 }
 
@@ -564,7 +580,7 @@ pub(crate) fn decode_wechat_v2(data: &[u8], key: &WeChatImageKey) -> Result<Vec<
         return Err(V2Error::InvalidContainer);
     }
     let mut padded = Vec::with_capacity(aligned);
-    let round_keys = expand_key(&key.0);
+    let round_keys = expand_key(&key.key);
     for block in data[15..aes_end].chunks_exact(16) {
         padded.extend_from_slice(&decrypt_block(block.try_into().unwrap(), &round_keys));
     }
@@ -574,7 +590,7 @@ pub(crate) fn decode_wechat_v2(data: &[u8], key: &WeChatImageKey) -> Result<Vec<
     }
     padded.truncate(padded.len() - pad);
     padded.extend_from_slice(&data[aes_end..raw_end]);
-    padded.extend(data[raw_end..].iter().map(|byte| byte ^ 0x88));
+    padded.extend(data[raw_end..].iter().map(|byte| byte ^ key.xor));
     if !looks_like_image(&padded) {
         return Err(V2Error::UnsupportedImage);
     }
@@ -767,6 +783,31 @@ mod tests {
         let image = image::load_from_memory(&decoded).unwrap();
         assert_eq!((image.width(), image.height()), (1, 1));
         assert_eq!(decoded.len(), 69);
+    }
+
+    #[test]
+    fn synthetic_wechat_v2_uses_account_specific_xor_byte() {
+        let ciphertext = hex::decode(
+            "aa8cd4419854df547fcb74ea695cc8852e2a5ea1a82c50669209674b48bc28dd\
+             a30411bba41cbbdf30ed9ef3a88f9c80ce19e97a934752e3ff2e7469c88dbbc1\
+             2b94da22ff16c463f3365f1faa52b988",
+        )
+        .unwrap();
+        let tail = b"TEST";
+        let mut container = Vec::new();
+        container.extend_from_slice(V2_MAGIC);
+        container.extend_from_slice(&(69u32).to_le_bytes());
+        container.extend_from_slice(&(tail.len() as u32).to_le_bytes());
+        container.push(0);
+        container.extend_from_slice(&ciphertext);
+        container.extend(tail.iter().map(|byte| byte ^ 0x5a));
+        let key = WeChatImageKey { key: *b"0123456789abcdef", xor: 0x5a };
+        let decoded = decode_wechat_v2(&container, &key).unwrap();
+        assert!(decoded.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(decoded.ends_with(tail));
+        let wrong = WeChatImageKey { key: *b"0123456789abcdef", xor: 0x88 };
+        let wrong_decoded = decode_wechat_v2(&container, &wrong).unwrap();
+        assert!(!wrong_decoded.ends_with(tail));
     }
 
     #[test]

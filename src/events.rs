@@ -924,6 +924,20 @@ impl EventStore {
             Some(scope), Some(Progress::EmailLive(advance)))
     }
 
+    pub(crate) fn advance_email_live(&self, scope: &AccountScope,
+        advance: &crate::email_local_sync::EmailAdvance) -> Result<()> {
+        if scope.platform != "email" || !advance.matches_account(&scope.account_id) {
+            return Err(EventError::BadRequest("email live scope mismatch"));
+        }
+        let db = self.write_connection()?;
+        let tx = db.unchecked_transaction()?;
+        self.verify_connection(&tx)?;
+        advance.check(&tx, true)?;
+        advance.record(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn import_imap_fixture(&self, request: IngestRequest, advance:&crate::imap_fixture::Advance)
         -> Result<IngestReceipt> {
         self.ingest_with_policy(crate::eml_import::PRODUCER,request,true,false,None,

@@ -9,8 +9,9 @@ use std::{collections::BTreeMap,path::Path};
 pub(crate) const PRODUCER: &str = "@offline/eml-v1";
 pub(crate) const MAX_FILE: usize = 256 * 1024;
 pub(crate) const MAX_LIVE_FILE: usize = 8 * 1024 * 1024;
-const MAX_LIVE_BODY: usize = 64 * 1024;
+pub(crate) const MAX_LIVE_BODY: usize = 64 * 1024;
 const MAX_LIVE_HEADER: usize = 64 * 1024;
+pub(crate) const MAX_LIVE_SUMMARY: usize = 2048;
 const MAX_HEADERS: usize = 16 * 1024;
 const MAX_HEADER_VALUE: usize = 4 * 1024;
 const MAX_HEADER_LINES: usize = 128;
@@ -248,7 +249,7 @@ fn live_headers(block: &[u8]) -> Option<Vec<(String, String)>> {
         if headers.len() >= MAX_HEADER_LINES { return None; }
         let (name, value) = line.split_once(':')?;
         if name.is_empty() || name.len() > 64
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || !name.bytes().all(|b| (33..=126).contains(&b) && b != b':')
         {
             return None;
         }
@@ -774,6 +775,126 @@ pub(crate) fn decode_live(raw: &[u8], account: &str) -> Result<NormalizedMessage
     if text.len() > MAX_LIVE_BODY { return Err(ImportError::Truncated); }
     if text.bytes().any(|b| b == 0) { return Err(ImportError::Format); }
     Ok(NormalizedMessage {
+        platform: "email".into(),
+        account_id: account.into(),
+        conversation_id: stable(account, root),
+        message_id: stable(account, &message_id_token),
+        title: Some(subject),
+        is_self,
+        sender_id,
+        sender_name,
+        timestamp,
+        text: Some(text),
+    })
+}
+
+fn bounded_summary(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if ch == '\0' || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')) {
+            continue;
+        }
+        if out.chars().count() >= MAX_LIVE_SUMMARY {
+            break;
+        }
+        out.push(if ch == '\r' { ' ' } else { ch });
+    }
+    out.trim().to_owned()
+}
+
+fn single_header(headers: &[(String, String)], name: &str) -> String {
+    let value = header_first(headers, name).unwrap_or("").replace(['\r', '\n'], " ");
+    let value: String = value.chars().filter(|c| !c.is_control()).take(512).collect();
+    value.trim().to_owned()
+}
+
+/// Build a bounded, retry-safe summary record for an oversized or damaged
+/// message. Headers and sender identity are still validated against the
+/// explicit mailbox, while the body is retained only as a bounded text
+/// excerpt when it can be decoded. Callers record the warning code separately.
+pub(crate) fn decode_live_summary(raw: &[u8], account: &str, warning_code: &str,
+    trusted_mailbox: bool)
+    -> Option<NormalizedMessage>
+{
+    if !canonical_account(account) || raw.is_empty() { return None; }
+    let search_end = raw.len().min(MAX_LIVE_HEADER + 4);
+    let mut split = None;
+    for offset in 0..search_end.saturating_sub(3) {
+        if &raw[offset..offset + 4] == b"\r\n\r\n" {
+            if offset <= MAX_LIVE_HEADER { split = Some((offset, 4)); }
+            break;
+        }
+        if &raw[offset..offset + 2] == b"\n\n" {
+            if offset <= MAX_LIVE_HEADER { split = Some((offset, 2)); }
+            break;
+        }
+    }
+    let (end, sep) = split?;
+    let headers = live_headers(&raw[..end])?;
+    let from_header = header_first(&headers, "from")?;
+    let (from, from_name) = extract_addresses(from_header).into_iter().next()?;
+    let mut account_match = from.eq_ignore_ascii_case(account);
+    if !account_match {
+        for name in ["to", "cc", "delivered-to", "x-original-to"] {
+            if let Some(value) = header_first(&headers, name) {
+                if extract_addresses(value).iter().any(|(a, _)| a.eq_ignore_ascii_case(account)) {
+                    account_match = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !account_match && !trusted_mailbox { return None; }
+    let is_self = from.eq_ignore_ascii_case(account);
+    let sender_id = if is_self { Some(account.to_owned()) } else { Some(from.to_ascii_lowercase()) };
+    let sender_name = if from_name.trim().is_empty() { sender_id.clone() } else {
+        Some(from_name.chars().take(512).collect())
+    };
+    let body = &raw[end + sep..];
+    let text_excerpt = if body.len() <= 256 * 1024 {
+        decode_part_body(&headers, body, 0).ok().flatten().and_then(|part| {
+            let value = match part { LivePart::Plain(text) => text, LivePart::Html(html) => strip_html(&html) };
+            let value = bounded_summary(&value);
+            (!value.is_empty()).then_some(value)
+        })
+    } else {
+        let prefix = &body[..64 * 1024];
+        decode_part_body(&headers, prefix, 0).ok().flatten().and_then(|part| {
+            let value = match part { LivePart::Plain(text) => text, LivePart::Html(html) => strip_html(&html) };
+            let value = bounded_summary(&value);
+            (!value.is_empty()).then_some(value)
+        })
+    };
+    let excerpt = text_excerpt.unwrap_or_else(|| format!("[body unavailable: {warning_code}]"));
+    let raw_hash = hex::encode(Sha256::digest(&raw[..raw.len().min(64 * 1024)]));
+    let ids = header_first(&headers, "message-id").map(extract_message_ids).unwrap_or_default();
+    let message_id_token = ids.first().cloned()
+        .unwrap_or_else(|| format!("<sha256-{raw_hash}@live.invalid>"));
+    let references = header_first(&headers, "references").map(extract_message_ids).unwrap_or_default();
+    let in_reply_to = header_first(&headers, "in-reply-to").map(extract_message_ids).unwrap_or_default();
+    let root = references.first().or_else(|| in_reply_to.first())
+        .map(String::as_str).unwrap_or(&message_id_token);
+    let timestamp = header_first(&headers, "date").map(live_timestamp).unwrap_or(0);
+    let mut subject = rfc2047_decode(header_first(&headers, "subject").unwrap_or(""));
+    subject = subject.chars().filter(|c| !c.is_control() || *c == ' ').take(512).collect();
+    subject = subject.trim().to_owned();
+    if subject.is_empty() { subject = "(no subject)".into(); }
+    while subject.len() > 1024 { subject.pop(); }
+    let mut text = String::new();
+    text.push_str("From: "); text.push_str(&single_header(&headers, "from")); text.push('\n');
+    text.push_str("To: "); text.push_str(&single_header(&headers, "to")); text.push('\n');
+    text.push_str("Subject: "); text.push_str(&subject); text.push('\n');
+    text.push_str("Date: "); text.push_str(&single_header(&headers, "date")); text.push('\n');
+    text.push_str("Message-ID: "); text.push_str(&single_header(&headers, "message-id")); text.push('\n');
+    text.push('\n');
+    text.push_str(&excerpt);
+    if text.len() > 16 * 1024 {
+        while text.len() > 16 * 1024 && !text.is_char_boundary(16 * 1024) {
+            text.pop();
+        }
+        text.truncate(16 * 1024);
+    }
+    Some(NormalizedMessage {
         platform: "email".into(),
         account_id: account.into(),
         conversation_id: stable(account, root),

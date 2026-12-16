@@ -49,6 +49,8 @@ pub enum Error {
     TooLarge,
     #[error("IMAP response was truncated or incomplete")]
     Truncated,
+    #[error("IMAP message is no longer present in the selected mailbox")]
+    Missing,
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -168,22 +170,20 @@ impl Credentials {
     }
 }
 
-struct DeadlineSocket(TcpStream, Instant);
+struct DeadlineSocket(TcpStream);
 impl DeadlineSocket {
-    fn remaining(&self) -> io::Result<Duration> {
-        self.1.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "IMAP deadline"))
-    }
+    // Each socket operation has its own bounded idle timeout; a healthy
+    // multi-message sync may legitimately run longer than one MAILBOX_TIMEOUT.
 }
 impl Read for DeadlineSocket {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.0.set_read_timeout(Some(self.remaining()?))?;
+        self.0.set_read_timeout(Some(SESSION_TIMEOUT))?;
         self.0.read(buffer)
     }
 }
 impl Write for DeadlineSocket {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.0.set_write_timeout(Some(self.remaining()?))?;
+        self.0.set_write_timeout(Some(SESSION_TIMEOUT))?;
         self.0.write(buffer)
     }
     fn flush(&mut self) -> io::Result<()> { self.0.flush() }
@@ -214,7 +214,7 @@ fn connect(settings: &Settings<'_>) -> Result<(Tls, [u8; 32])> {
     let host = ServerName::try_from(settings.hostname.to_owned()).map_err(|_| Error::Config)?;
     let mut tls = ClientConnection::new(Arc::new(config), host).map_err(|_| Error::Transport)?;
     let socket = TcpStream::connect_timeout(&settings.endpoint, CONNECT_TIMEOUT).map_err(transport)?;
-    let mut socket = DeadlineSocket(socket, Instant::now() + SESSION_TIMEOUT);
+    let mut socket = DeadlineSocket(socket);
     while tls.is_handshaking() { tls.complete_io(&mut socket).map_err(transport)?; }
     let leaf = tls.peer_certificates().and_then(|chain| chain.first()).ok_or(Error::Transport)?;
     if hex::encode(Sha256::digest(leaf.as_ref())) != settings.leaf_sha256 {
@@ -340,16 +340,35 @@ fn flags(value: &str) -> bool {
         .is_some_and(|s| !s.contains(['(', ')', '[', ']', '{', '}', '"']))
 }
 
+fn untagged_count(response: &str) -> Option<u32> {
+    let mut fields = response.split(' ');
+    if fields.next() != Some("*") { return None; }
+    let count = fields.next().and_then(|value| number(value, false))?;
+    let kind = fields.next()?;
+    if fields.next().is_some() { return None; }
+    (kind.eq_ignore_ascii_case("EXISTS") || kind.eq_ignore_ascii_case("RECENT"))
+        .then_some(count)
+}
+
 fn fetch_one<S: Read + Write>(wire: &mut BufReader<S>, tag:&str, uid: u32, exists: u32,
     max_bytes:usize, body: &mut impl Write) -> Result<usize>
 {
     if max_bytes==0||max_bytes>MAX_FETCH_FILE{return Err(Error::Protocol);}
     send(wire, format!("{tag} UID FETCH {uid} (UID RFC822.SIZE BODY.PEEK[]<0.{}>)\r\n", max_bytes + 1).as_bytes())?;
-    let bytes = line(wire)?;
+    let mut current_exists = exists;
+    let bytes = loop {
+        let candidate = line(wire)?;
+        if status(text(&candidate)?, tag, "NO").is_some() { return Err(Error::Missing); }
+        if let Some(count) = untagged_count(text(&candidate)?) {
+            current_exists = current_exists.max(count);
+            continue;
+        }
+        break candidate;
+    };
     let response = text(&bytes)?;
     let mut fields = response.split(' ');
     if fields.next() != Some("*")
-        || fields.next().and_then(|s| number(s, false)).is_none_or(|n| n > exists)
+        || fields.next().and_then(|s| number(s, false)).is_none_or(|n| n > current_exists)
         || !fields.next().is_some_and(|s| s.eq_ignore_ascii_case("FETCH"))
         || !fields.next().is_some_and(|s| s.eq_ignore_ascii_case("(UID"))
         || fields.next().and_then(|s| number(s, false)) != Some(uid)
@@ -370,6 +389,59 @@ fn fetch_one<S: Read + Write>(wire: &mut BufReader<S>, tag:&str, uid: u32, exist
 
     // The caller supplies either a discard sink or a bounded in-memory buffer.
     // No wire event can choose a path or write to an archive.
+    let mut scratch = Zeroizing::new([0_u8; 4_096]);
+    let mut remaining = literal;
+    while remaining != 0 {
+        let step = remaining.min(scratch.len());
+        wire.read_exact(&mut scratch[..step]).map_err(transport_io)?;
+        body.write_all(&scratch[..step]).map_err(transport)?;
+        remaining -= step;
+    }
+    if line(wire)?.as_slice() != b")" { return Err(Error::Truncated); }
+    let complete = line(wire)?;
+    if !status(text(&complete)?, tag, "OK").is_some_and(|s| !s.starts_with('[')) {
+        return Err(Error::Protocol);
+    }
+    Ok(literal)
+}
+
+/// Fetch only a bounded prefix of a message. Used for safe header/summary
+/// fallback when RFC822.SIZE is over the body budget; EXAMINE keeps the
+/// mailbox read-only and the literal is never allowed to exceed `max_bytes`.
+fn fetch_prefix_one<S: Read + Write>(wire: &mut BufReader<S>, tag: &str, uid: u32, exists: u32,
+    max_bytes: usize, body: &mut impl Write) -> Result<usize>
+{
+    if max_bytes == 0 || max_bytes > MAX_FETCH_FILE { return Err(Error::Protocol); }
+    send(wire, format!("{tag} UID FETCH {uid} (UID RFC822.SIZE BODY.PEEK[]<0.{}>)\r\n",
+        max_bytes.saturating_sub(1)).as_bytes())?;
+    let mut current_exists = exists;
+    let bytes = loop {
+        let candidate = line(wire)?;
+        if status(text(&candidate)?, tag, "NO").is_some() { return Err(Error::Missing); }
+        if let Some(count) = untagged_count(text(&candidate)?) {
+            current_exists = current_exists.max(count);
+            continue;
+        }
+        break candidate;
+    };
+    let response = text(&bytes)?;
+    let mut fields = response.split(' ');
+    if fields.next() != Some("*")
+        || fields.next().and_then(|s| number(s, false)).is_none_or(|n| n > current_exists)
+        || !fields.next().is_some_and(|s| s.eq_ignore_ascii_case("FETCH"))
+        || !fields.next().is_some_and(|s| s.eq_ignore_ascii_case("(UID"))
+        || fields.next().and_then(|s| number(s, false)) != Some(uid)
+        || !fields.next().is_some_and(|s| s.eq_ignore_ascii_case("RFC822.SIZE"))
+    {
+        return Err(Error::Protocol);
+    }
+    let _size = fields.next().and_then(|s| number(s, false)).ok_or(Error::Protocol)? as usize;
+    if !fields.next().is_some_and(|s| s.eq_ignore_ascii_case("BODY[]<0>")) {
+        return Err(Error::Protocol);
+    }
+    let literal = fields.next().and_then(|v| v.strip_prefix('{')?.strip_suffix('}'))
+        .and_then(|v| number(v, false)).ok_or(Error::Protocol)? as usize;
+    if literal > max_bytes || fields.next().is_some() { return Err(Error::Truncated); }
     let mut scratch = Zeroizing::new([0_u8; 4_096]);
     let mut remaining = literal;
     while remaining != 0 {
@@ -642,6 +714,19 @@ impl MailboxSession {
         self.next_tag = self.next_tag.saturating_add(1);
         let mut body = Zeroizing::new(Vec::new());
         let used = fetch_one(&mut self.wire, &tag, uid, self.exists, max_bytes, &mut *body)?;
+        if used != body.len() { return Err(Error::Truncated); }
+        Ok(body)
+    }
+
+    pub(crate) fn fetch_prefix(&mut self, uid: u32, max_bytes: usize)
+        -> Result<Zeroizing<Vec<u8>>>
+    {
+        if uid == 0 { return Err(Error::Config); }
+        if max_bytes == 0 || max_bytes > MAX_FETCH_FILE { return Err(Error::Config); }
+        let tag = format!("a{}", self.next_tag);
+        self.next_tag = self.next_tag.saturating_add(1);
+        let mut body = Zeroizing::new(Vec::new());
+        let used = fetch_prefix_one(&mut self.wire, &tag, uid, self.exists, max_bytes, &mut *body)?;
         if used != body.len() { return Err(Error::Truncated); }
         Ok(body)
     }

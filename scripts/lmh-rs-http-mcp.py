@@ -72,6 +72,7 @@ MEDIA_CACHE = Path(os.environ.get(
 MEDIA_CACHE_LOCK = threading.Lock()
 MEDIA_CACHE_READY = False
 WECHAT_IMAGE_KEY: bytes | None = None
+WECHAT_IMAGE_XOR: int = 0x88
 MEDIA_ROOTS: list[Path] | None = None
 
 
@@ -86,6 +87,19 @@ def _load_wechat_image_key() -> bytes | None:
     else:
         raise SystemExit("wechat_image_key_invalid")
     return key if len(key) == 16 else None
+
+
+def _load_wechat_image_xor() -> int:
+    value = os.environ.get("LMH_WECHAT_IMAGE_XOR", "").strip()
+    if not value:
+        return 0x88
+    try:
+        parsed = int(value, 16) if value.lower().startswith("0x") else int(value, 10)
+    except ValueError:
+        raise SystemExit("wechat_image_key_invalid")
+    if not 0 <= parsed <= 255:
+        raise SystemExit("wechat_image_key_invalid")
+    return parsed
 
 
 def _sniff_image(data: bytes) -> tuple[str, str] | None:
@@ -423,7 +437,7 @@ def _decode_wechat_v2(path: Path) -> tuple[bytes, str] | None:
         aes = aes[:-pad]
     raw_end = len(data) - xor_size
     raw = data[15 + aligned:raw_end] if 15 + aligned < raw_end else b""
-    tail = bytes(byte ^ 0x88 for byte in data[raw_end:])
+    tail = bytes(byte ^ WECHAT_IMAGE_XOR for byte in data[raw_end:])
     plain = aes + raw + tail
     sniffed = _sniff_image(plain)
     return (plain, sniffed[0]) if sniffed else None
@@ -1075,6 +1089,8 @@ def main() -> None:
 
     global WECHAT_IMAGE_KEY
     WECHAT_IMAGE_KEY = _load_wechat_image_key()
+    global WECHAT_IMAGE_XOR
+    WECHAT_IMAGE_XOR = _load_wechat_image_xor()
 
     data = args.data
     log_path = args.log or data / "http-mcp.log"

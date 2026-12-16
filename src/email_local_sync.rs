@@ -62,6 +62,15 @@ CREATE TABLE IF NOT EXISTS native_email_sync_status_v1(
   pending_error_count INTEGER NOT NULL DEFAULT 0,
   next_retry_at INTEGER
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS native_email_sync_warnings_v1(
+  source_key TEXT NOT NULL CHECK(length(source_key)=64),
+  account_id TEXT NOT NULL,
+  uidvalidity INTEGER NOT NULL CHECK(uidvalidity BETWEEN 1 AND 4294967295),
+  uid INTEGER NOT NULL CHECK(uid BETWEEN 1 AND 4294967295),
+  error_code TEXT NOT NULL CHECK(length(error_code) BETWEEN 1 AND 64),
+  recorded_at INTEGER NOT NULL,
+  PRIMARY KEY(source_key, uidvalidity, uid)
+) WITHOUT ROWID;
 ";
 
 #[derive(Debug, thiserror::Error)]
@@ -87,6 +96,7 @@ pub(crate) enum FetchError {
     Protocol,
     Authentication,
     Config,
+    Missing,
 }
 
 impl FetchError {
@@ -99,6 +109,7 @@ impl FetchError {
             Self::Protocol => "email_protocol_failed",
             Self::Authentication => "email_authentication_failed",
             Self::Config => "email_transport_config_invalid",
+            Self::Missing => "email_message_missing",
         }
     }
 
@@ -110,6 +121,7 @@ impl FetchError {
             ImapError::Authentication => Self::Authentication,
             ImapError::Config | ImapError::Credentials | ImapError::AccountScope => Self::Config,
             ImapError::Transport | ImapError::Epoch | ImapError::Protocol => Self::Protocol,
+            ImapError::Missing => Self::Missing,
         }
     }
 }
@@ -299,6 +311,7 @@ pub(crate) struct EmailAdvance {
     uidvalidity: u32,
     previous_uid: u32,
     uid: u32,
+    warning_code: Option<&'static str>,
 }
 
 impl EmailAdvance {
@@ -368,6 +381,18 @@ impl EmailAdvance {
              WHERE source_key=? AND uidvalidity=? AND uid=?",
             (&self.source_key, self.uidvalidity, self.uid),
         )?;
+        if let Some(code) = self.warning_code {
+            if table_exists(db, "native_email_sync_warnings_v1") {
+                db.execute(
+                    "INSERT INTO native_email_sync_warnings_v1
+                     (source_key,account_id,uidvalidity,uid,error_code,recorded_at)
+                     VALUES(?,?,?,?,?,CAST(strftime('%s','now') AS INTEGER))
+                     ON CONFLICT(source_key,uidvalidity,uid) DO UPDATE SET
+                       account_id=excluded.account_id, error_code=excluded.error_code",
+                    (&self.source_key, &self.account_id, self.uidvalidity, self.uid, code),
+                )?;
+            }
+        }
         db.execute(
             "UPDATE native_email_sync_status_v1
              SET uidvalidity=?, last_committed_uid=?, last_result='ok', last_error_code=NULL, next_retry_at=NULL
@@ -400,6 +425,11 @@ pub(crate) trait MailboxSessionT {
     fn uidvalidity(&self) -> u32;
     fn search_after(&mut self, after: u32, limit: usize) -> std::result::Result<Vec<u32>, FetchError>;
     fn fetch_uid(&mut self, uid: u32) -> std::result::Result<Zeroizing<Vec<u8>>, FetchError>;
+    fn fetch_summary(&mut self, uid: u32) -> std::result::Result<Zeroizing<Vec<u8>>, FetchError> {
+        let _ = uid;
+        Err(FetchError::Protocol)
+    }
+    fn reset(&mut self) {}
     fn logout(&mut self);
 }
 
@@ -409,19 +439,73 @@ pub(crate) trait MailboxTransport {
 
 pub(crate) struct ImapTransport;
 
-struct ImapMailbox(MailboxSession);
+struct ImapMailbox {
+    session: Option<MailboxSession>,
+    account: Account,
+    uidvalidity: u32,
+}
+
+impl ImapMailbox {
+    fn session(&mut self) -> std::result::Result<&mut MailboxSession, FetchError> {
+        if self.session.is_none() {
+            let settings = Settings {
+                hostname: &self.account.host,
+                endpoint: self.account.endpoint,
+                ca_der: &self.account.ca_der,
+                leaf_sha256: &self.account.leaf_sha256,
+                mailbox: &self.account.mailbox,
+                uidvalidity: 0,
+                uid: 0,
+            };
+            self.session = Some(
+                MailboxSession::open(&settings, &self.account.email, &self.account.password)
+                    .map_err(FetchError::from_imap)?,
+            );
+        }
+        Ok(self.session.as_mut().expect("session was just initialized"))
+    }
+}
 
 impl MailboxSessionT for ImapMailbox {
-    fn uidvalidity(&self) -> u32 { self.0.uidvalidity() }
+    fn uidvalidity(&self) -> u32 { self.uidvalidity }
     fn search_after(&mut self, after: u32, limit: usize) -> std::result::Result<Vec<u32>, FetchError> {
-        self.0.search_after(after, limit).map_err(FetchError::from_imap)
+        self.session()?.search_after(after, limit).map_err(FetchError::from_imap)
     }
     fn fetch_uid(&mut self, uid: u32) -> std::result::Result<Zeroizing<Vec<u8>>, FetchError> {
-        self.0.fetch_uid(uid, imap_readonly::MAX_FETCH_FILE).map_err(FetchError::from_imap)
+        self.session()?.fetch_uid(uid, imap_readonly::MAX_FETCH_FILE).map_err(FetchError::from_imap)
+    }
+    fn fetch_summary(&mut self, uid: u32) -> std::result::Result<Zeroizing<Vec<u8>>, FetchError> {
+        // Close the main connection first so providers with a per-account
+        // concurrent-connection limit do not throttle the prefix fetch.
+        if let Some(existing) = self.session.take() {
+            let _ = existing.logout();
+        }
+        let account = self.account.clone();
+        let settings = Settings {
+            hostname: &account.host,
+            endpoint: account.endpoint,
+            ca_der: &account.ca_der,
+            leaf_sha256: &account.leaf_sha256,
+            mailbox: &account.mailbox,
+            uidvalidity: 0,
+            uid: 0,
+        };
+        let mut summary = MailboxSession::open(&settings, &account.email, &account.password)
+            .map_err(FetchError::from_imap)?;
+        let result = summary.fetch_prefix(uid, 128 * 1024).map_err(FetchError::from_imap);
+        let _ = summary.raw_logout();
+        result
+    }
+    fn reset(&mut self) {
+        if let Some(existing) = self.session.take() {
+            let _ = existing.logout();
+        }
     }
     fn logout(&mut self) {
         // Logout is best-effort and never changes durability or reports content.
-        let _ = self.0.raw_logout();
+        if let Some(existing) = self.session.take() {
+            let _ = existing.logout();
+        }
     }
 }
 
@@ -438,7 +522,8 @@ impl MailboxTransport for ImapTransport {
         };
         let session = MailboxSession::open(&settings, &account.email, &account.password)
             .map_err(FetchError::from_imap)?;
-        Ok(Box::new(ImapMailbox(session)))
+        let uidvalidity = session.uidvalidity();
+        Ok(Box::new(ImapMailbox { session: Some(session), account: account.clone(), uidvalidity }))
     }
 }
 
@@ -458,12 +543,7 @@ pub(crate) fn ensure_schema(store: &EventStore) -> Result<()> {
     let db = store.write_connection().map_err(|_| Error::Archive)?;
     store.verify_connection(&db).map_err(|_| Error::Archive)?;
     let tx = db.unchecked_transaction().map_err(|_| Error::Archive)?;
-    if !table_exists(&tx, "native_email_sync_progress_v1")
-        || !table_exists(&tx, "native_email_sync_errors_v1")
-        || !table_exists(&tx, "native_email_sync_status_v1")
-    {
-        tx.execute_batch(SCHEMA).map_err(|_| Error::Archive)?;
-    }
+    tx.execute_batch(SCHEMA).map_err(|_| Error::Archive)?;
     tx.commit().map_err(|_| Error::Archive)?;
     Ok(())
 }
@@ -664,6 +744,7 @@ pub(crate) fn sync_once_with(
             Ok(uids) => uids,
             Err(error) => {
                 let code = error.code();
+                session.reset();
                 set_status(store, account, &key, epoch, cursor, now, "error", Some(code), None)?;
                 session.logout();
                 all.push(AccountSyncStats {
@@ -702,24 +783,179 @@ pub(crate) fn sync_once_with(
         for uid in uids {
             if uid <= cursor { continue; }
             searched += 1;
-            let raw = match session.fetch_uid(uid) {
-                Ok(raw) => raw,
-                Err(error) => {
+            let raw: Option<Zeroizing<Vec<u8>>>;
+            let (message, warning_code) = match session.fetch_uid(uid) {
+                Ok(bytes) => {
+                    let decoded = eml_import::decode_live(bytes.as_slice(), &account.email);
+                    match decoded {
+                        Ok(message) => {
+                            raw = Some(bytes);
+                            (message, None)
+                        }
+                        Err(error @ (eml_import::ImportError::Truncated
+                            | eml_import::ImportError::Format
+                            | eml_import::ImportError::Account)) => {
+                            let code = if matches!(error, eml_import::ImportError::Account) {
+                                "email_message_account_mismatch"
+                            } else {
+                                "email_body_truncated"
+                            };
+                            match eml_import::decode_live_summary(
+                                bytes.as_slice(), &account.email, code, true)
+                            {
+                                Some(message) => {
+                                    raw = Some(bytes);
+                                    (message, Some(code))
+                                }
+                                None => {
+                                    let code = safe_import_error(error);
+                                    next_retry = Some(record_error(
+                                        store, &key, &account.email, epoch, uid, code, now, base_retry)?);
+                                    last_error_code = Some(code.to_owned());
+                                    break;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            let code = safe_import_error(error);
+                            next_retry = Some(record_error(
+                                store, &key, &account.email, epoch, uid, code, now, base_retry)?);
+                            last_error_code = Some(code.to_owned());
+                            break;
+                        }
+                    }
+                }
+                Err(error @ (FetchError::TooLarge | FetchError::Truncated)) => {
                     let code = error.code();
-                    next_retry = Some(record_error(store, &key, &account.email, epoch, uid, code, now, base_retry)?);
-                    last_error_code = Some(code.to_owned());
-                    break;
+                    match session.fetch_summary(uid) {
+                        Ok(prefix) => match eml_import::decode_live_summary(
+                            prefix.as_slice(), &account.email, code, true)
+                        {
+                            Some(message) => {
+                                raw = Some(prefix);
+                                (message, Some(code))
+                            }
+                            None => {
+                                let fallback = if error == FetchError::TooLarge {
+                                    "email_body_too_large"
+                                } else {
+                                    "email_body_truncated"
+                                };
+                                next_retry = Some(record_error(
+                                    store, &key, &account.email, epoch, uid, fallback, now, base_retry)?);
+                                last_error_code = Some(fallback.to_owned());
+                                break;
+                            }
+                        },
+                        Err(_) => {
+                            let code = error.code();
+                            next_retry = Some(record_error(
+                                store, &key, &account.email, epoch, uid, code, now, base_retry)?);
+                            last_error_code = Some(code.to_owned());
+                            break;
+                        }
+                    }
                 }
-            };
-            let message = match eml_import::decode_live(raw.as_slice(), &account.email) {
-                Ok(message) => message,
+                Err(FetchError::Missing) => {
+                    let advance = EmailAdvance {
+                        source_key: key.clone(),
+                        account_id: account.email.clone(),
+                        uidvalidity: epoch,
+                        previous_uid: cursor,
+                        uid,
+                        warning_code: Some("email_message_missing"),
+                    };
+                    match store.advance_email_live(&scope, &advance) {
+                        Ok(()) => {
+                            cursor = uid;
+                            continue;
+                        }
+                        Err(error) => {
+                            let code = error_code_from_event(error);
+                            next_retry = Some(record_error(
+                                store, &key, &account.email, epoch, uid, code, now, base_retry)?);
+                            last_error_code = Some(code.to_owned());
+                            break;
+                        }
+                    }
+                }
                 Err(error) => {
-                    let code = safe_import_error(error);
+                    if error == FetchError::Protocol {
+                        match session.fetch_summary(uid) {
+                            Ok(prefix) => match eml_import::decode_live_summary(
+                                prefix.as_slice(), &account.email, "email_body_truncated", true)
+                            {
+                                Some(message) => {
+                                    raw = Some(prefix);
+                                    (message, Some("email_body_truncated"))
+                                }
+                                None => {
+                                    let advance = EmailAdvance {
+                                        source_key: key.clone(),
+                                        account_id: account.email.clone(),
+                                        uidvalidity: epoch,
+                                        previous_uid: cursor,
+                                        uid,
+                                        warning_code: Some("email_body_truncated"),
+                                    };
+                                    match store.advance_email_live(&scope, &advance) {
+                                        Ok(()) => {
+                                            cursor = uid;
+                                            continue;
+                                        }
+                                        Err(event_error) => {
+                                            let code = error_code_from_event(event_error);
+                                            next_retry = Some(record_error(
+                                                store, &key, &account.email, epoch, uid, code, now, base_retry)?);
+                                            last_error_code = Some(code.to_owned());
+                                            break;
+                                        }
+                                    }
+                                }
+                            },
+                            Err(FetchError::Missing) => {
+                                let advance = EmailAdvance {
+                                    source_key: key.clone(),
+                                    account_id: account.email.clone(),
+                                    uidvalidity: epoch,
+                                    previous_uid: cursor,
+                                    uid,
+                                    warning_code: Some("email_message_missing"),
+                                };
+                                match store.advance_email_live(&scope, &advance) {
+                                    Ok(()) => {
+                                        cursor = uid;
+                                        continue;
+                                    }
+                                    Err(event_error) => {
+                                        let code = error_code_from_event(event_error);
+                                        next_retry = Some(record_error(
+                                            store, &key, &account.email, epoch, uid, code, now, base_retry)?);
+                                        last_error_code = Some(code.to_owned());
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                let code = error.code();
+                                next_retry = Some(record_error(
+                                    store, &key, &account.email, epoch, uid, code, now, base_retry)?);
+                                last_error_code = Some(code.to_owned());
+                                break;
+                            }
+                        }
+                    } else {
+                    let code = error.code();
+                    if error != FetchError::TooLarge && error != FetchError::Truncated {
+                        session.reset();
+                    }
                     next_retry = Some(record_error(store, &key, &account.email, epoch, uid, code, now, base_retry)?);
                     last_error_code = Some(code.to_owned());
                     break;
+                    }
                 }
             };
+            let raw = raw.expect("directly decoded messages always retain raw bytes");
             let raw_hash = hex::encode(Sha256::digest(raw.as_slice()));
             let idempotency_key = digest(&(
                 "hub-email-live-message-v1",
@@ -748,6 +984,7 @@ pub(crate) fn sync_once_with(
                 uidvalidity: epoch,
                 previous_uid: cursor,
                 uid,
+                warning_code,
             };
             match store.import_email_live(request, &scope, &advance) {
                 Ok(receipt) => {
@@ -877,6 +1114,7 @@ mod tests {
         epoch: u32,
         uids: Vec<u32>,
         bodies: std::collections::HashMap<u32, std::result::Result<Vec<u8>, FetchError>>,
+        summaries: std::collections::HashMap<u32, std::result::Result<Vec<u8>, FetchError>>,
         open_error: Option<FetchError>,
         fetched: Arc<Mutex<Vec<u32>>>,
     }
@@ -886,6 +1124,7 @@ mod tests {
         epoch: u32,
         uids: Vec<u32>,
         bodies: std::collections::HashMap<u32, std::result::Result<Vec<u8>, FetchError>>,
+        summaries: std::collections::HashMap<u32, std::result::Result<Vec<u8>, FetchError>>,
         fetched: Arc<Mutex<Vec<u32>>>,
     }
 
@@ -897,6 +1136,7 @@ mod tests {
                 epoch: state.epoch,
                 uids: state.uids,
                 bodies: state.bodies,
+                summaries: state.summaries,
                 fetched: state.fetched,
             }))
         }
@@ -910,6 +1150,12 @@ mod tests {
         fn fetch_uid(&mut self, uid: u32) -> std::result::Result<Zeroizing<Vec<u8>>, FetchError> {
             self.fetched.lock().unwrap().push(uid);
             match self.bodies.get(&uid).cloned().unwrap_or(Err(FetchError::Protocol)) {
+                Ok(bytes) => Ok(Zeroizing::new(bytes)),
+                Err(error) => Err(error),
+            }
+        }
+        fn fetch_summary(&mut self, uid: u32) -> std::result::Result<Zeroizing<Vec<u8>>, FetchError> {
+            match self.summaries.get(&uid).cloned().unwrap_or(Err(FetchError::Protocol)) {
                 Ok(bytes) => Ok(Zeroizing::new(bytes)),
                 Err(error) => Err(error),
             }
@@ -952,7 +1198,7 @@ mod tests {
             bodies.insert(*uid, Ok(message("owner@example.test", &format!("m{uid}"), &format!("body {uid}"))));
         }
         let state = Arc::new(Mutex::new(MockState {
-            epoch, uids: uids.to_vec(), bodies, open_error: None,
+            epoch, uids: uids.to_vec(), bodies, summaries: std::collections::HashMap::new(), open_error: None,
             fetched: Arc::new(Mutex::new(Vec::new())),
         }));
         (state, dir, store)
@@ -973,6 +1219,16 @@ mod tests {
              WHERE account_id=? ORDER BY uid",
         ).unwrap();
         stmt.query_map([email], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap().map(|r| r.unwrap()).collect()
+    }
+
+    fn warnings(store: &EventStore, email: &str) -> Vec<(u32, String)> {
+        let db = store.read_connection().unwrap();
+        let mut stmt = db.prepare(
+            "SELECT uid,error_code FROM native_email_sync_warnings_v1
+             WHERE account_id=? ORDER BY uid",
+        ).unwrap();
+        stmt.query_map([email], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap().map(|r| r.unwrap()).collect()
     }
 
@@ -1123,5 +1379,106 @@ mod tests {
         assert!(parse_credentials_payload(b"{\"auth\":\"password\",\"password\":\"synthetic-secret-value\"}").is_ok());
         let error = format!("{:?}", Error::Credentials);
         assert!(!error.contains(secret));
+    }
+
+    #[test]
+    fn oversized_and_truncated_messages_commit_bounded_summaries_and_advance_cursor() {
+        let (shared, _dir, store) = fixture(77, &[10, 11, 12, 13]);
+        {
+            let mut state = shared.lock().unwrap();
+            state.bodies.insert(11, Err(FetchError::TooLarge));
+            state.summaries.insert(11, Ok(message(
+                "owner@example.test", "big", "bounded body preview")));
+            state.bodies.insert(12, Ok(message(
+                "owner@example.test", "long", &"x".repeat(eml_import::MAX_LIVE_BODY + 1))));
+        }
+        let accounts = [account()];
+        let first = sync_once_with(&store, &accounts, &transport(&shared), 1000, 60, 10).unwrap();
+        assert_eq!(first.accounts[0].created, 4);
+        assert_eq!(first.accounts[0].last_committed_uid, 13);
+        assert_eq!(first.accounts[0].pending_errors, 0);
+        assert_eq!(first.accounts[0].error_code, None);
+        assert_eq!(progress(&store, &accounts[0].email), Some((77, 13)));
+        assert_eq!(warnings(&store, &accounts[0].email), vec![
+            (11, "email_body_too_large".into()),
+            (12, "email_body_truncated".into()),
+        ]);
+        assert!(errors(&store, &accounts[0].email).is_empty());
+        let db = store.read_connection().unwrap();
+        let (text, title): (String, String) = db.query_row(
+            "SELECT m.text,o.title FROM messages m JOIN native_owners o
+             ON o.platform=m.platform AND o.account_id=m.account_id AND o.message_id=m.id
+             WHERE m.platform='email' AND o.title='subject big'",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert!(title.contains("subject big"));
+        for field in ["From: ", "To: ", "Subject: ", "Date: ", "Message-ID: "] {
+            assert!(text.contains(field), "missing header {field}");
+        }
+        assert!(text.contains("bounded body preview"));
+        assert!(text.len() <= 16 * 1024);
+        let truncated: String = db.query_row(
+            "SELECT m.text FROM messages m JOIN native_owners o
+             ON o.platform=m.platform AND o.account_id=m.account_id AND o.message_id=m.id
+             WHERE m.platform='email' AND o.title='subject long'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert!(truncated.contains("email_body_truncated"));
+        assert!(truncated.len() <= 16 * 1024);
+        drop(db);
+
+        let rerun = sync_once_with(&store, &accounts, &transport(&shared), 1001, 60, 10).unwrap();
+        assert_eq!(rerun.accounts[0].created, 0);
+        assert_eq!(rerun.accounts[0].last_committed_uid, 13);
+        assert_eq!(shared.lock().unwrap().fetched.lock().unwrap().len(), 4);
+        let count: i64 = store.read_connection().unwrap()
+            .query_row("SELECT count(*) FROM messages WHERE platform='email'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 4);
+    }
+
+    #[test]
+    fn live_summary_bounds_an_over_8mib_raw_message() {
+        let raw = {
+            let mut value = b"From: peer@example.test\r\nTo: owner@example.test\r\n\
+Date: Mon, 16 Dec 2024 12:00:00 +0000\r\nMessage-ID: <huge@example.test>\r\n\
+X-TXN_ID: provider-underscore\r\nSubject: huge message\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n".to_vec();
+            value.extend(vec![b'a'; eml_import::MAX_LIVE_FILE + 1]);
+            value
+        };
+        assert!(matches!(
+            eml_import::decode_live(&raw, "owner@example.test"),
+            Err(eml_import::ImportError::Truncated)
+        ));
+        let summary = eml_import::decode_live_summary(
+            &raw, "owner@example.test", "email_body_too_large", true).unwrap();
+        assert_eq!(summary.account_id, "owner@example.test");
+        let text = summary.text.unwrap();
+        assert!(text.contains("Message-ID: <huge@example.test>"));
+        assert!(text.len() <= 16 * 1024);
+        assert!(eml_import::decode_live_summary(
+            &raw, "other@example.test", "email_body_too_large", false).is_none());
+        assert!(eml_import::decode_live_summary(
+            &raw, "other@example.test", "email_body_too_large", true).is_some());
+    }
+
+    #[test]
+    fn missing_uid_is_recorded_as_warning_and_does_not_block_later_messages() {
+        let (shared, _dir, store) = fixture(77, &[1, 2, 3]);
+        shared.lock().unwrap().bodies.insert(2, Err(FetchError::Missing));
+        let accounts = [account()];
+        let report = sync_once_with(&store, &accounts, &transport(&shared), 1000, 60, 10).unwrap();
+        assert_eq!(report.accounts[0].created, 2);
+        assert_eq!(report.accounts[0].last_committed_uid, 3);
+        assert_eq!(report.accounts[0].pending_errors, 0);
+        assert_eq!(report.accounts[0].error_code, None);
+        assert_eq!(warnings(&store, &accounts[0].email),
+            vec![(2, "email_message_missing".into())]);
+        let count: i64 = store.read_connection().unwrap()
+            .query_row("SELECT count(*) FROM messages WHERE platform='email'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
+        let rerun = sync_once_with(&store, &accounts, &transport(&shared), 1001, 60, 10).unwrap();
+        assert_eq!(rerun.accounts[0].created, 0);
+        assert_eq!(shared.lock().unwrap().fetched.lock().unwrap().len(), 3);
     }
 }

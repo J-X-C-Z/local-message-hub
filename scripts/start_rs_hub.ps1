@@ -125,8 +125,25 @@ function Ensure-Live {
         }
     }
 
-    $child = Start-Process -FilePath $bin -ArgumentList $cliArgs -WorkingDirectory $root `
-        -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru
+    $previousKey = $env:LMH_WECHAT_IMAGE_KEY
+    $injected = $false
+    try {
+        if (-not $previousKey) {
+            $material = Get-WechatImageKey
+            if ($material) {
+                $env:LMH_WECHAT_IMAGE_KEY = $material.Key
+                $env:LMH_WECHAT_IMAGE_XOR = [string]$material.Xor
+                $injected = $true
+            }
+        }
+        $child = Start-Process -FilePath $bin -ArgumentList $cliArgs -WorkingDirectory $root `
+            -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru
+    } finally {
+        if ($injected) {
+            Remove-Item Env:LMH_WECHAT_IMAGE_KEY -ErrorAction SilentlyContinue
+            Remove-Item Env:LMH_WECHAT_IMAGE_XOR -ErrorAction SilentlyContinue
+        }
+    }
     try { $child.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::Normal } catch {}
     for ($attempt = 0; $attempt -lt 40; $attempt++) {
         if (Test-LiveHealth) {
@@ -174,17 +191,40 @@ function Get-WechatImageKey {
         }
     }
     if ($account) {
+        $wxidAccount = $account -replace '_\w{4}$', ''
         $sha = [System.Security.Cryptography.SHA256]::Create()
         try {
-            $digest = ([System.BitConverter]::ToString(
-                $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($account))
-            ) -replace '-', '').ToLowerInvariant()
+            $digests = @(
+                ([System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($account))) -replace '-', '').ToLowerInvariant(),
+                ([System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($wxidAccount))) -replace '-', '').ToLowerInvariant()
+            ) | Select-Object -Unique
         } finally {
             $sha.Dispose()
         }
-        $legacyKeyFile = Join-Path $legacyRoot ".local\integrations\wechat\cache\image_keys\$digest.dpapi"
-        if (Test-Path -LiteralPath $legacyKeyFile) {
-            $candidates += $legacyKeyFile
+        foreach ($digest in $digests) {
+            foreach ($candidate in @(
+                (Join-Path $root ".data\image_keys\$digest.dpapi"),
+                (Join-Path $legacyRoot ".local\integrations\wechat\cache\image_keys\$digest.dpapi")
+            )) {
+                if (Test-Path -LiteralPath $candidate) { $candidates += $candidate }
+            }
+        }
+    }
+    $acceptedAccounts = @()
+    if ($account) {
+        $acceptedAccounts += $account
+        $acceptedAccounts += ($account -replace '_\w{4}$', '')
+    }
+    $existingCandidates = @($candidates | Where-Object { Test-Path -LiteralPath $_ })
+    if ($existingCandidates.Count -eq 0 -and $account) {
+        $extractScript = Join-Path $root "scripts\extract-wechat-image-key.py"
+        if ((Test-Path -LiteralPath $extractScript) -and (Test-Path -LiteralPath $bridgePython)) {
+            try {
+                & $bridgePython -u $extractScript --account $account --rust-root $root 2>$null | Out-Null
+            } catch { }
+            if (Test-Path -LiteralPath $wechatImageKeyFile) {
+                $candidates = @($wechatImageKeyFile) + $candidates
+            }
         }
     }
     foreach ($candidate in $candidates) {
@@ -197,16 +237,21 @@ function Get-WechatImageKey {
             $text = [System.Text.Encoding]::UTF8.GetString($bytes)
             try {
                 $value = $text | ConvertFrom-Json
-                if ($value.key -and (-not $value.account_id -or -not $account -or $value.account_id -eq $account)) {
+                if ($value.key -and ((-not $value.account_id) -or (-not $account) -or ($acceptedAccounts -contains [string]$value.account_id))) {
                     $key = [string]$value.key
                     if ($key.Length -eq 16 -and $key -match '^[\x20-\x7E]{16}$') {
-                        return $key
+                        $xor = 0x88
+                        if ($null -ne $value.xor) {
+                            try { $xor = [int]$value.xor } catch { $xor = 0x88 }
+                            if ($xor -lt 0 -or $xor -gt 255) { $xor = 0x88 }
+                        }
+                        return [pscustomobject]@{ Key = $key; Xor = $xor }
                     }
                 }
             } catch {
                 $key = [string]$text
                 if ($bytes.Length -eq 16 -and $key.Length -eq 16 -and $key -match '^[\x20-\x7E]{16}$') {
-                    return $key
+                    return [pscustomobject]@{ Key = $key; Xor = 0x88 }
                 }
             }
         } catch {
@@ -253,9 +298,10 @@ function Ensure-Bridge {
     $injectedKey = $false
     try {
         if (-not $previousKey) {
-            $key = Get-WechatImageKey
-            if ($key) {
-                $env:LMH_WECHAT_IMAGE_KEY = $key
+            $material = Get-WechatImageKey
+            if ($material) {
+                $env:LMH_WECHAT_IMAGE_KEY = $material.Key
+                $env:LMH_WECHAT_IMAGE_XOR = [string]$material.Xor
                 $injectedKey = $true
             }
         }
@@ -266,6 +312,7 @@ function Ensure-Bridge {
     } finally {
         if ($injectedKey) {
             Remove-Item Env:LMH_WECHAT_IMAGE_KEY -ErrorAction SilentlyContinue
+            Remove-Item Env:LMH_WECHAT_IMAGE_XOR -ErrorAction SilentlyContinue
         }
     }
     for ($attempt = 0; $attempt -lt 40; $attempt++) {
