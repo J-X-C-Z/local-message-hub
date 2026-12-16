@@ -341,7 +341,7 @@ impl Store {
         let store = Self {
             location: StoreLocation::Snapshot(uri.into()),
         };
-        store.status()?;
+        store.validate()?;
         Ok(store)
     }
 
@@ -349,7 +349,7 @@ impl Store {
         let store = Self {
             location: StoreLocation::Live(events),
         };
-        store.status()?;
+        store.validate()?;
         Ok(store)
     }
 
@@ -377,7 +377,12 @@ impl Store {
     }
 
     fn configure_reader(db: Connection, budget: Option<Duration>) -> Result<Connection> {
-        db.busy_timeout(Duration::from_millis(500))?;
+        let busy = if budget.is_none() {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_millis(500)
+        };
+        db.busy_timeout(busy)?;
         db.pragma_update(None, "query_only", true)?;
         db.pragma_update(None, "trusted_schema", false)?;
         db.set_limit(
@@ -389,12 +394,18 @@ impl Store {
             // matching rows. The callback lives only for this connection/request.
             let deadline = Instant::now() + budget;
             db.progress_handler(2048, Some(move || Instant::now() >= deadline));
+        } else {
+            db.progress_handler(0, None::<fn() -> bool>);
         }
         Ok(db)
     }
 
-    pub fn status(&self) -> Result<Value> {
-        let db = self.connection_with_budget(None)?;
+    fn validate(&self) -> Result<()> {
+        let db = self.connection()?;
+        Self::validate_schema(&db)
+    }
+
+    fn validate_schema(db: &Connection) -> Result<()> {
         let schema_version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if schema_version != SCHEMA_VERSION {
             return Err(StoreError::Schema);
@@ -405,6 +416,13 @@ impl Store {
         if ready != 5 {
             return Err(StoreError::Schema);
         }
+        Ok(())
+    }
+
+    pub fn status(&self) -> Result<Value> {
+        let db = self.connection_with_budget(None)?;
+        Self::validate_schema(&db)?;
+        let schema_version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let total_messages: i64 = if index_exists(&db, "native_messages_order")? {
             db.query_row(
                 "SELECT COUNT(*) FROM messages INDEXED BY native_messages_order",
