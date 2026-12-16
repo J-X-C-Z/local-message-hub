@@ -40,10 +40,11 @@ fn counts(verify: &dyn Fn() -> bool, store: &Store, scope: &AccountScope) -> Opt
 }
 
 pub(crate) fn status(verify: &dyn Fn() -> bool, store: &Store, scope: &AccountScope, is_live: bool) -> Option<Value> {
-    let (messages, conversations, _) = counts(verify,store,scope)?;
-    let state = if is_live { "live" } else { "unknown" };
-    Some(json!({"items":[{"platform":scope.platform,"state":state,"last_sync":null,
-        "has_error":false,"message_count":messages,"conversation_count":conversations}]}))
+    if !verify() { return None; }
+    let db = store.connection().ok()?;
+    let value = crate::mcp_compat::scoped_status(&db, scope, is_live).ok()?;
+    if !verify() { return None; }
+    Some(value)
 }
 
 fn segment(s: &str) -> String {

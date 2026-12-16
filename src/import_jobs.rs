@@ -187,6 +187,17 @@ pub(crate) struct ListQuery { after:Option<String>,limit:Option<usize> }
 struct Summary { job_id:String, phase:Phase, rows:usize, created:Option<usize>, unchanged:Option<usize> }
 
 #[derive(Serialize)]
+pub(crate) struct SafeJob {
+    pub job_id:String, pub phase:Phase, pub rows:usize,
+    pub created:Option<usize>, pub unchanged:Option<usize>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SafePage {
+    pub items:Vec<SafeJob>, pub limit:usize, pub offset:usize, pub has_more:bool,
+}
+
+#[derive(Serialize)]
 pub(crate) struct ListPage { items:Vec<Summary>, next_after:Option<String>, has_more:bool }
 
 pub(crate) fn list(store:&EventStore,plugin:&str,scope:&AccountScope,query:ListQuery)->Result<ListPage,Error> {
@@ -220,6 +231,66 @@ pub(crate) fn list(store:&EventStore,plugin:&str,scope:&AccountScope,query:ListQ
     items.truncate(limit);
     let next_after=items.last().filter(|_|has_more).map(|last|last.job_id.clone());
     Ok(ListPage{items,next_after,has_more})
+}
+
+fn safe_row(row:&rusqlite::Row<'_>)->rusqlite::Result<SafeJob>{
+    let job_id:String=row.get(0)?;
+    if !digest(&job_id){return Err(rusqlite::Error::InvalidQuery);}
+    Ok(SafeJob{job_id,phase:Phase::decode(row.get_ref(1)?.as_str()?)?,
+        rows:row.get(2)?,created:row.get(3)?,unchanged:row.get(4)?})
+}
+
+/// Read-only catalog for the unscoped bridge grant, or the exact owner's jobs
+/// for a scoped grant. Never selects confirmations or staged payloads.
+pub(crate) fn safe_list(store:&EventStore,plugin:&str,scope:Option<&AccountScope>,
+    limit:usize,offset:usize)->Result<SafePage,Error>{
+    if !(1..=100).contains(&limit)||offset>10_000{return Err(Error::Input);}
+    store.require_ordinary()?;
+    let mut db=store.read_connection()?;
+    let tx=db.transaction()?;
+    store.verify_connection(&tx)?;
+    if !installed(&tx)?{return Ok(SafePage{items:vec![],limit,offset,has_more:false});}
+    let mut values=if let Some(scope)=scope {
+        let owner=owner(store,plugin,scope)?;
+        let mut stmt=tx.prepare("SELECT job,phase,total,created,unchanged FROM native_local_import_jobs
+            WHERE owner COLLATE BINARY=?1 ORDER BY job COLLATE BINARY LIMIT ?2 OFFSET ?3")?;
+        stmt.query_map(params![owner,limit as i64+1,offset as i64],safe_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        let mut stmt=tx.prepare("SELECT job,phase,total,created,unchanged FROM native_local_import_jobs
+            ORDER BY job COLLATE BINARY LIMIT ?1 OFFSET ?2")?;
+        stmt.query_map(params![limit as i64+1,offset as i64],safe_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let has_more=values.len()>limit;
+    values.truncate(limit);
+    tx.commit()?;
+    Ok(SafePage{items:values,limit,offset,has_more})
+}
+
+pub(crate) fn safe_status(store:&EventStore,plugin:&str,scope:Option<&AccountScope>,
+    job_id:&str)->Result<SafeJob,Error>{
+    if !digest(job_id){return Err(Error::Input);}
+    store.require_ordinary()?;
+    let mut db=store.read_connection()?;
+    let tx=db.transaction()?;
+    store.verify_connection(&tx)?;
+    if !installed(&tx)?{return Err(Error::Missing);}
+    if let Some(scope)=scope {
+        let key=owner(store,plugin,scope)?;
+        return tx.query_row("SELECT job,phase,total,created,unchanged
+            FROM native_local_import_jobs WHERE owner COLLATE BINARY=?1 AND job COLLATE BINARY=?2",
+            params![key,job_id],safe_row).optional()?.ok_or(Error::Missing)
+            .and_then(|job|{tx.commit().map_err(|_|Error::Storage)?;Ok(job)});
+    }
+    let mut stmt=tx.prepare("SELECT job,phase,total,created,unchanged
+        FROM native_local_import_jobs WHERE job COLLATE BINARY=?1 LIMIT 2")?;
+    let jobs=stmt.query_map([job_id],safe_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    if jobs.len()!=1{return Err(Error::Missing);}
+    let job=jobs.into_iter().next().ok_or(Error::Missing)?;
+    tx.commit()?;
+    Ok(job)
 }
 
 /// Read only the coarse phase for the exact desktop grant; never fetch payload

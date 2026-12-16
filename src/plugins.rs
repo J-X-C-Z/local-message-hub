@@ -84,6 +84,14 @@ pub enum Permission {
     TranscriptionWrite,
     #[serde(rename = "drafts.review.queue")]
     DraftReview,
+    #[serde(rename = "send.prepare")]
+    SendPrepare,
+    #[serde(rename = "send.read")]
+    SendRead,
+    #[serde(rename = "send.review")]
+    SendReview,
+    #[serde(rename = "imports.read")]
+    ImportsRead,
     #[serde(rename = "client.preferences.manage")]
     ClientPreferences,
     #[serde(rename = "notifications.read")]
@@ -275,6 +283,20 @@ impl Plugins {
                     || !permissions.contains(&Permission::DraftRead) || !permissions.contains(&Permission::Conversations)) {
                 return Err(ConfigError::Invalid);
             }
+            let send_prepare=permissions.contains(&Permission::SendPrepare);
+            let send_read=permissions.contains(&Permission::SendRead);
+            if (send_prepare||send_read) && !matches!(grant.kind,PluginKind::Tool|PluginKind::ScopedTool) {
+                return Err(ConfigError::Invalid);
+            }
+            if permissions.contains(&Permission::SendReview)
+                && (grant.kind!=PluginKind::Desktop || grant.account_scope.as_ref()
+                    .is_none_or(|scope| !matches!(scope.platform.as_str(),"wechat"|"qq"|"wecom"))) {
+                return Err(ConfigError::Invalid);
+            }
+            if permissions.contains(&Permission::ImportsRead)
+                && !matches!(grant.kind,PluginKind::Desktop|PluginKind::Tool|PluginKind::ScopedTool) {
+                return Err(ConfigError::Invalid);
+            }
             if permissions.contains(&Permission::LegacyEventsRead)
                 && (grant.kind!=PluginKind::Desktop || grant.account_scope.is_none()
                     || !permissions.contains(&Permission::Events)) {
@@ -308,6 +330,13 @@ impl Plugins {
                 return Err(ConfigError::Invalid);
             }
             let mcp_permissions = [Permission::McpSources, Permission::McpPrompts, Permission::McpIncoming, Permission::McpConversationNote];
+            let bridge_mcp = grant.kind==PluginKind::Tool && grant.account_scope.is_none()
+                && !permissions.contains(&Permission::McpPrompts)
+                && !permissions.contains(&Permission::McpConversationNote)
+                && (!permissions.contains(&Permission::McpIncoming)
+                    || permissions.contains(&Permission::Messages))
+                && (!permissions.contains(&Permission::McpSources)
+                    || permissions.contains(&Permission::Messages));
             if grant.kind == PluginKind::ScopedTool {
                 if grant.account_scope.as_ref().is_none_or(|scope| matches!(scope.account_id.as_str(),"."|".."))
                     || if permissions.contains(&Permission::McpIncoming) {
@@ -315,16 +344,22 @@ impl Plugins {
                     } else if permissions.contains(&Permission::McpConversationNote) {
                         permissions.len() != 1
                     } else {
-                        permissions.iter().any(|p| !matches!(p, Permission::Messages | Permission::Media | Permission::McpSources | Permission::McpPrompts | Permission::McpSync))
+                        permissions.iter().any(|p| !matches!(p,
+                            Permission::Messages | Permission::Media | Permission::McpSources | Permission::McpPrompts
+                            | Permission::McpSync | Permission::SendPrepare | Permission::SendRead
+                            | Permission::ImportsRead | Permission::AnnualReport | Permission::PairReport
+                            | Permission::RelationshipRead | Permission::AnalyticsProfiles))
                             || (permissions.contains(&Permission::Media) && !permissions.contains(&Permission::Messages))
-                            || (!permissions.contains(&Permission::Messages)
-                                && !permissions.contains(&Permission::McpSync)
-                                && (!permissions.contains(&Permission::McpSources) || permissions.contains(&Permission::McpPrompts)))
+                            || (permissions.contains(&Permission::McpPrompts) && !permissions.contains(&Permission::Messages))
+                            || ![Permission::Messages,Permission::McpSync,Permission::McpSources,
+                                Permission::SendPrepare,Permission::SendRead,Permission::ImportsRead,
+                                Permission::AnnualReport,Permission::PairReport,Permission::RelationshipRead,
+                                Permission::AnalyticsProfiles].iter().any(|p| permissions.contains(p))
                     }
                 {
                     return Err(ConfigError::Invalid);
                 }
-            } else if mcp_permissions.iter().any(|p| permissions.contains(p)) {
+            } else if mcp_permissions.iter().any(|p| permissions.contains(p)) && !bridge_mcp {
                 return Err(ConfigError::Invalid);
             }
             let custom = [Permission::ConversationEdit, Permission::ContactEdit, Permission::MetadataAudit]
@@ -347,7 +382,8 @@ impl Plugins {
             }
             if (permissions.contains(&Permission::AnnualReport) || permissions.contains(&Permission::PairReport)
                 || permissions.contains(&Permission::AnalyticsProfiles) || permissions.contains(&Permission::RelationshipRead))
-                && (grant.kind != PluginKind::Desktop || grant.account_scope.is_none())
+                && !((matches!(grant.kind,PluginKind::Desktop|PluginKind::ScopedTool) && grant.account_scope.is_some())
+                    || grant.kind==PluginKind::Tool)
             { return Err(ConfigError::Invalid); }
             if (permissions.contains(&Permission::DraftRead) || permissions.contains(&Permission::DraftWrite))
                 && (grant.kind != PluginKind::Desktop || grant.account_scope.is_none()
@@ -371,13 +407,13 @@ impl Plugins {
                     || ((event_write||source_preferences||scoring||display||registration) && !editor) || permissions.len()!=expected
                     || !grant.campus_profile.as_deref().is_some_and(crate::campus::slug)
                 { return Err(ConfigError::Invalid); }
-            } else if permissions.contains(&Permission::CampusRead)
-                || permissions.contains(&Permission::CampusBookmarkWrite)
+            } else if permissions.contains(&Permission::CampusBookmarkWrite)
                 || permissions.contains(&Permission::CampusEventWrite)
                 || permissions.contains(&Permission::CampusSourcePreferenceWrite)
                 || permissions.contains(&Permission::CampusScoringWrite)
                 || permissions.contains(&Permission::CampusDisplayWrite)
-                || permissions.contains(&Permission::CampusRegistrationWrite) || grant.campus_profile.is_some() {
+                || permissions.contains(&Permission::CampusRegistrationWrite) || grant.campus_profile.is_some()
+                || (permissions.contains(&Permission::CampusRead) && grant.kind!=PluginKind::Tool) {
                 return Err(ConfigError::Invalid);
             }
             let ingestion = permissions.contains(&Permission::Ingest);
@@ -660,18 +696,33 @@ mod tests {
     }
 
     #[test]
-    fn annual_activity_permission_is_exact_desktop_only() {
+    fn annual_activity_permission_is_exact_scoped_or_bridge_tool() {
         let (_,hash)=generate_token().unwrap();
         let grant=json!({"id":"fixture.annual","kind":"desktop","token_sha256":hash,
             "account_scope":{"platform":"qq","account_id":"mine"},"permissions":["analytics.annual.read"]});
         let valid=|g:&Value| Plugins::parse(&serde_json::to_vec(&json!({"version":1,"grants":[g]})).unwrap()).is_ok();
         assert!(valid(&grant));
-        for kind in ["tool","scoped-tool","producer","desktop"] {
+        let mut tool=grant.clone();
+        tool["kind"]=json!("tool");
+        tool.as_object_mut().unwrap().remove("account_scope");
+        assert!(valid(&tool));
+        let mut scoped=grant.clone();
+        scoped["kind"]=json!("scoped-tool");
+        assert!(valid(&scoped));
+        for kind in ["desktop","scoped-tool"] {
             let mut invalid=grant.clone();
             invalid["kind"]=json!(kind);
             invalid.as_object_mut().unwrap().remove("account_scope");
             assert!(!valid(&invalid));
         }
+        let mut producer=grant.clone();
+        producer["kind"]=json!("producer");
+        producer.as_object_mut().unwrap().remove("account_scope");
+        assert!(!valid(&producer));
+        let mut scoped_tool_no_scope=grant;
+        scoped_tool_no_scope["kind"]=json!("scoped-tool");
+        scoped_tool_no_scope.as_object_mut().unwrap().remove("account_scope");
+        assert!(!valid(&scoped_tool_no_scope));
     }
 
     #[test]
@@ -739,5 +790,39 @@ mod tests {
             "account_scope": {"platform": "wechat", "account_id": "owner"},
             "permissions": ["messages.read", "mcp.sync.run"]
         })));
+    }
+
+    #[test]
+    fn bridge_compatibility_permissions_remain_explicit_and_require_messages_for_mcp_reads() {
+        let (_, hash) = generate_token().unwrap();
+        let parses = |permissions: Value| {
+            Plugins::parse(
+                &serde_json::to_vec(&json!({"version":1,"grants":[{
+                    "id":"compat.tool","kind":"tool","token_sha256":hash,
+                    "permissions":permissions
+                }]}))
+                .unwrap(),
+            )
+            .is_ok()
+        };
+        assert!(parses(json!([
+            "conversations.read","messages.read","contacts.read","mcp.sync.run","media.read",
+            "mcp.incoming.read","mcp.sources.read","campus.read","analytics.annual.read",
+            "analytics.pair.read","analytics.relationships","analytics.profiles",
+            "imports.read","send.prepare","send.read"
+        ])));
+        assert!(!parses(json!(["mcp.sources.read"])));
+        assert!(!parses(json!(["mcp.incoming.read"])));
+        assert!(!parses(json!(["messages.read","mcp.prompts.read"])));
+        assert!(!parses(json!(["messages.read","send.review"])));
+        let desktop_review = Plugins::parse(
+            &serde_json::to_vec(&json!({"version":1,"grants":[{
+                "id":"local.desktop","kind":"desktop","token_sha256":hash,
+                "account_scope":{"platform":"wechat","account_id":"owner"},
+                "permissions":["send.review"]
+            }]}))
+            .unwrap(),
+        );
+        assert!(desktop_review.is_ok());
     }
 }

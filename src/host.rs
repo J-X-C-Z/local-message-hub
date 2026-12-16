@@ -26,7 +26,7 @@ use crate::{
     operations_http, transcription_http, export_presets_http, moments_http,
     live_http::{self, LiveHttp},
     metadata_http,
-    drafts_http, draft_review_http, client_prefs_http,
+    drafts_http, draft_review_http, send_http, client_prefs_http,
     notifications_http,
     import_jobs_http, source_jobs_http,
     campus_http, campus_events_http, campus_preferences_http, campus_scoring_http, campus_display_http, campus_registration_http,
@@ -181,6 +181,7 @@ async fn authorize(State(host): State<Host>, mut request: Request, next: Next) -
         else if source_jobs_http::write_route(uri.path()) { Some(Permission::SourceJobsManage) }
         else if uri.path() == drafts_http::PATH { Some(Permission::DraftWrite) }
         else if cfg!(unix) && uri.path() == draft_review_http::PATH { Some(Permission::DraftReview) }
+        else if send_http::write_route(uri.path()) { Some(Permission::SendReview) }
         else if uri.path() == client_prefs_http::PATH { Some(Permission::ClientPreferences) }
         else if uri.path() == transcription_http::PATH { Some(Permission::TranscriptionWrite) }
         else if uri.path() == transcription_http::LEGACY_TRANSCRIBE { Some(Permission::TranscriptionRead) }
@@ -503,6 +504,13 @@ async fn manifest(State(host): State<Host>, Extension(plugin): Extension<Plugin>
     }
     if cfg!(unix) && live && plugin.permissions.contains(&Permission::DraftReview) {
         manifest["local_draft_review"]=json!({"path":draft_review_http::PATH,"requests_only":true,"delivery":false});
+    }
+    if live && plugin.kind == crate::plugins::PluginKind::Desktop
+        && plugin.permissions.contains(&Permission::SendReview) {
+        manifest["local_send_requests"]=json!({
+            "path":send_http::PATH,"inspect":send_http::INSPECT,"decide":send_http::DECIDE,
+            "delivery":false,"mcp_can_approve":false
+        });
     }
     if live && plugin.permissions.contains(&Permission::ClientPreferences) {
         manifest["client_preferences"]=json!({"path":client_prefs_http::PATH,"ui_only":true});
@@ -1581,6 +1589,7 @@ fn router_impl_with_addons(
             .merge(campus_registration_http::router(events.clone()));
         #[cfg(unix)]
         { routes=routes.merge(draft_review_http::router(events.clone())); }
+        routes=routes.merge(send_http::router(events.clone()));
 
     }
     #[cfg(target_os = "linux")]

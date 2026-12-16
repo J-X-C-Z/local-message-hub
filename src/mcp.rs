@@ -2,7 +2,7 @@ use crate::{
     events::EventStore,
     media,
     message_index::{self, Embeddings, Scope},
-    mcp_incoming, mcp_metadata, mcp_scoped,
+    mcp_compat, mcp_incoming, mcp_metadata, mcp_scoped, mcp_send,
     mcp_sync::{self, LiveSyncConfig},
     plugins::{AccountScope, Permission, Plugin, PluginKind},
     snapshot::Snapshot,
@@ -554,9 +554,16 @@ fn serve_archive(
         PluginKind::ScopedTool => plugin.account_scope.as_ref(),
         _ => None,
     };
-    let incoming = plugin.permissions.contains(&Permission::McpIncoming);
-    let note = plugin.permissions.contains(&Permission::McpConversationNote);
-    let live_tool = incoming || note;
+    let incoming_exclusive = plugin.kind == PluginKind::ScopedTool
+        && plugin.permissions.len() == 1
+        && plugin.permissions.contains(&Permission::McpIncoming);
+    let note_exclusive = plugin.kind == PluginKind::ScopedTool
+        && plugin.permissions.len() == 1
+        && plugin.permissions.contains(&Permission::McpConversationNote);
+    let live_tool = incoming_exclusive || note_exclusive;
+    let incoming_enabled = plugin.permissions.contains(&Permission::McpIncoming)
+        && plugin.permissions.contains(&Permission::Messages)
+        && !incoming_exclusive;
     let available = match &archive {
         Archive::Live(_) => scope.is_some() && live_tool && plugin.permissions.len() == 1,
         Archive::Snapshot(..) | Archive::LiveRead(..) => !live_tool && (plugin.kind == PluginKind::Tool || scope.is_some()),
@@ -664,11 +671,11 @@ fn serve_archive(
                     })
                 }) =>
             {
-                if incoming {
+                if incoming_exclusive {
                     emit(&mut output,&result(id,json!({"tools":[mcp_incoming::definition(scope.unwrap(),structured)]})))?;
                     continue;
                 }
-                if note {
+                if note_exclusive {
                     emit(&mut output,&result(id,json!({"tools":[mcp_metadata::definition(scope.unwrap(),structured)]})))?;
                     continue;
                 }
@@ -684,8 +691,29 @@ fn serve_archive(
                 if is_live_read && plugin.permissions.contains(&Permission::McpSync) {
                     tools.push(mcp_sync::definition(structured, scope));
                 }
+                if incoming_enabled && matches!(archive, Archive::Live(_) | Archive::LiveRead(..)) {
+                    tools.push(match scope {
+                        Some(scope) => mcp_incoming::definition(scope, structured),
+                        None => mcp_incoming::definition_generic(structured),
+                    });
+                }
+                if is_live_read {
+                    for tool in mcp_send::TOOLS.iter().copied().filter(|tool| tool.permitted(&plugin)) {
+                        tools.push(tool.definition(structured, scope));
+                    }
+                }
                 for tool in media::TOOLS.iter().copied().filter(|tool| tool.permitted(&plugin)) {
                     tools.push(tool.definition(structured, scope));
+                }
+                for name in mcp_compat::TOOLS.iter().copied() {
+                    if name == mcp_scoped::STATUS && scope.is_some() {
+                        continue;
+                    }
+                    if mcp_compat::permitted(name, &plugin)
+                        && let Some(definition) = mcp_compat::definition(name, structured, scope)
+                    {
+                        tools.push(definition);
+                    }
                 }
                 result(id, json!({"tools":tools}))
             }
@@ -734,7 +762,7 @@ fn call_live(id: Value, params: Option<&Value>, events: &EventStore,
         return error(id,-32602,"Tool arguments must be an object.");
     };
     let response = if note { mcp_metadata::call(args,events,scope) }
-        else { mcp_incoming::call(args,events,plugin,scope) };
+        else { mcp_incoming::call(args,events,plugin,Some(scope)) };
     match response {
         Ok(value) => tool_result(id,value,structured,false),
         Err(message) => tool_error(id,message),
@@ -769,7 +797,7 @@ fn call(
     if params.get("_meta").is_some_and(|value| !value.is_object()) {
         return error(id, -32602, "Invalid tool call metadata.");
     }
-    if name == mcp_scoped::STATUS {
+    if name == mcp_scoped::STATUS && scope.is_some() {
         let Some(scope) = scope.filter(|_| plugin.permissions.contains(&Permission::McpSources)) else {
             return error(id,-32602,"Unknown or ungranted tool.");
         };
@@ -790,6 +818,32 @@ fn call(
         };
         let reads = plugin.permissions.contains(&Permission::Messages);
         return match mcp_sync::call(&args, events, sync_config, scope, embeddings, reads) {
+            Ok(value) => tool_result(id, value, structured, false),
+            Err(message) => tool_error(id, message),
+        };
+    }
+    if name == mcp_incoming::TOOL
+        && plugin.permissions.contains(&Permission::McpIncoming)
+        && plugin.permissions.contains(&Permission::Messages)
+    {
+        let Some((events, _, _)) = live else {
+            return error(id, -32602, "Unknown or ungranted tool.");
+        };
+        if !verify() { return tool_error(id, "Archive is no longer available."); }
+        return match mcp_incoming::call(&args, events, plugin, scope) {
+            Ok(value) => tool_result(id, value, structured, false),
+            Err(message) => tool_error(id, message),
+        };
+    }
+    if let Some(tool) = mcp_send::TOOLS.iter().copied().find(|tool| tool.name() == name) {
+        if !tool.permitted(plugin) {
+            return error(id, -32602, "Unknown or ungranted tool.");
+        }
+        let Some((events, _, _)) = live else {
+            return error(id, -32602, "Unknown or ungranted tool.");
+        };
+        if !verify() { return tool_error(id, "Archive is no longer available."); }
+        return match mcp_send::call(tool, &args, events, plugin, scope) {
             Ok(value) => tool_result(id, value, structured, false),
             Err(message) => tool_error(id, message),
         };
@@ -818,6 +872,29 @@ fn call(
             Ok(value) => tool_result(id, value, structured, false),
             Err(message) => tool_error(id, message),
         };
+    }
+    if mcp_compat::TOOLS.contains(&name)
+        && !(name == mcp_scoped::STATUS && scope.is_some())
+    {
+        if !mcp_compat::permitted(name, plugin) {
+            return error(id, -32602, "Unknown or ungranted tool.");
+        }
+        if !verify() { return tool_error(id, "Archive is no longer available."); }
+        let events = live.map(|(events, _, _)| events);
+        let value = match mcp_compat::call(
+            name,
+            &args,
+            store,
+            events,
+            plugin,
+            scope,
+            live.is_some(),
+        ) {
+            Ok(value) => value,
+            Err(message) => return tool_error(id, message),
+        };
+        if !verify() { return tool_error(id, "Archive is no longer available."); }
+        return tool_result(id, value, structured, false);
     }
     let Some(tool) = TOOLS.iter().copied()
         .find(|tool| tool.name() == name && tool.permitted(plugin, live.is_some())) else {
@@ -947,4 +1024,226 @@ fn tool_result(id: Value, mut value: Value, structured: bool, images: bool) -> V
     envelope["id"] = id;
     envelope["result"] = response;
     envelope
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message_index::Embeddings;
+    use crate::mcp_sync::LiveSyncConfig;
+
+    fn bridge_plugin() -> Plugin {
+        Plugin {
+            id: "local.http-bridge".into(),
+            kind: PluginKind::Tool,
+            permissions: [
+                Permission::Conversations,
+                Permission::Messages,
+                Permission::Contacts,
+                Permission::McpSync,
+                Permission::Media,
+                Permission::McpIncoming,
+                Permission::McpSources,
+                Permission::CampusRead,
+                Permission::ImportsRead,
+                Permission::AnnualReport,
+                Permission::PairReport,
+                Permission::RelationshipRead,
+                Permission::AnalyticsProfiles,
+                Permission::SendPrepare,
+                Permission::SendRead,
+            ]
+            .into_iter()
+            .collect(),
+            account_scope: None,
+            campus_profile: None,
+        }
+    }
+
+    fn frames(input: &str, archive: Archive, plugin: Plugin) -> Vec<Value> {
+        let mut output = Vec::new();
+        serve_archive(input.as_bytes(), &mut output, archive, plugin).unwrap();
+        String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect()
+    }
+
+    fn session(requests: &[Value]) -> String {
+        let mut lines = vec![
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-11-25","capabilities":{},
+                "clientInfo":{"name":"test","version":"1"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        ];
+        lines.extend_from_slice(requests);
+        lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    }
+
+    fn call_request(id: i64, name: &str, args: Value) -> Value {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+               "params":{"name":name,"arguments":args}})
+    }
+
+    #[test]
+    fn bridge_tools_list_reaches_41_and_prepare_never_delivers() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        std::fs::create_dir(&live).unwrap();
+        let events = EventStore::init(&live).unwrap();
+        events
+            .write_connection()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO messages(platform,account_id,id,conversation_id,sender_id,sender_name,
+                    timestamp,type,text,is_self) VALUES(
+                    'wechat','wxid_fixture','m1','wxid_peer','wxid_peer','Peer',
+                    1700000000,'text','hello',0);",
+            )
+            .unwrap();
+        let store = Store::open_live(events.clone()).unwrap();
+        let archive = Archive::LiveRead(
+            events.clone(),
+            store,
+            LiveSyncConfig::default(),
+            Embeddings::Missing,
+        );
+        let input = session(&[
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            call_request(
+                3,
+                "get_message",
+                json!({"platform":"wechat","account_id":"wxid_fixture","message_id":"m1"}),
+            ),
+            call_request(
+                4,
+                "get_message",
+                json!({"platform":"wechat","account_id":"wxid_fixture","message_id":"m1","unknown":true}),
+            ),
+            call_request(
+                5,
+                "send_wechat_message",
+                json!({"account_id":"wxid_fixture","conversation_type":"private",
+                       "conversation_id":"wxid_peer","text":"hello",
+                       "request_id":"request_0001"}),
+            ),
+            call_request(
+                6,
+                "get_wechat_send_status",
+                json!({"request_id":"request_0001"}),
+            ),
+            call_request(
+                7,
+                "send_wechat_message",
+                json!({"account_id":"wxid_fixture","conversation_type":"private",
+                       "conversation_id":"wxid_peer","text":"changed",
+                       "request_id":"request_0001"}),
+            ),
+        ]);
+        let responses = frames(&input, archive, bridge_plugin());
+        assert_eq!(responses.len(), 7);
+        assert_eq!(
+            responses[0]["result"]["serverInfo"]["name"],
+            "local-message-hub-rs"
+        );
+        let names = responses[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names.len(), 41, "{names:?}");
+        for required in [
+            "send_wechat_message",
+            "get_wechat_send_status",
+            "wait_for_new_messages",
+            "get_source_status",
+            "list_accounts",
+            "get_wechat_article_full_text",
+            "list_campus_sources",
+            "get_annual_report",
+            "list_group_chat_profiles",
+        ] {
+            assert!(names.contains(&required), "{required} missing: {names:?}");
+        }
+        let message = &responses[2]["result"];
+        assert_eq!(message["isError"], false);
+        assert_eq!(
+            serde_json::from_str::<Value>(message["content"][0]["text"].as_str().unwrap())
+                .unwrap()["id"],
+            "m1"
+        );
+        assert_eq!(responses[3]["result"]["isError"], true);
+        let prepared = &responses[4]["result"];
+        assert_eq!(prepared["isError"], false);
+        assert_eq!(prepared["structuredContent"]["state"], "pending");
+        assert_eq!(prepared["structuredContent"]["delivery_performed"], false);
+        assert_eq!(
+            responses[5]["result"]["structuredContent"]["state"],
+            "pending"
+        );
+        assert_eq!(responses[6]["result"]["isError"], true);
+    }
+
+    #[test]
+    fn scoped_tool_smoke_fills_scope_and_rejects_cross_account_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        std::fs::create_dir(&live).unwrap();
+        let events = EventStore::init(&live).unwrap();
+        events
+            .write_connection()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO messages(platform,account_id,id,conversation_id,text,timestamp)
+                 VALUES('wechat','wxid_owner','m1','wxid_peer','hello',1700000000);",
+            )
+            .unwrap();
+        let store = Store::open_live(events.clone()).unwrap();
+        let scope = AccountScope {
+            platform: "wechat".into(),
+            account_id: "wxid_owner".into(),
+        };
+        let plugin = Plugin {
+            id: "local.scoped".into(),
+            kind: PluginKind::ScopedTool,
+            permissions: [Permission::Messages].into_iter().collect(),
+            account_scope: Some(scope.clone()),
+            campus_profile: None,
+        };
+        let archive = Archive::LiveRead(
+            events.clone(),
+            store,
+            LiveSyncConfig::default(),
+            Embeddings::Missing,
+        );
+        let input = session(&[
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            call_request(3, "get_message", json!({"message_id":"m1"})),
+            call_request(
+                4,
+                "get_message",
+                json!({"account_id":"wxid_other","message_id":"m1"}),
+            ),
+        ]);
+        let responses = frames(&input, archive, plugin);
+        let names = responses[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"get_message"));
+        assert!(!names.contains(&"send_wechat_message"));
+        assert!(!names.contains(&"get_annual_report"));
+        assert_eq!(responses[2]["result"]["isError"], false);
+        assert_eq!(responses[3]["result"]["isError"], true);
+        let _ = scope;
+    }
 }
