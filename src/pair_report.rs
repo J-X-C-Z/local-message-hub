@@ -35,7 +35,7 @@ pub(crate) fn report(store:Store,scope:AccountScope,q:LegacyQuery,detail:Detail)
         || q.conversation_id.is_empty() || q.conversation_id.len()>1024
         || q.conversation_id.chars().any(char::is_control)
     {return Err(bad());}
-    let mut db=store.connection()?;
+    let mut db=store.analytics_connection()?;
     let tx=db.transaction()?;
     pair(&tx,&scope,q.year,&q.conversation_id,MAX_ROWS,detail)
 }

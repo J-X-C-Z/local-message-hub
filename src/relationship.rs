@@ -120,7 +120,7 @@ fn read(
     let lower = date_bound(dates.0, false)?;
     let upper = date_bound(dates.1, true)?;
     if lower > upper { return Err(bad()); }
-    let mut connection = store.connection()?;
+    let mut connection = store.analytics_connection()?;
     let db = connection.transaction()?;
     // Eligibility and aggregates must see the same indexed SQLite snapshot.
     let eligible = db.query_row(

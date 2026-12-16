@@ -29,7 +29,7 @@ fn can(plugin: &Plugin, p: Permission) -> bool { plugin.permissions.contains(&p)
 
 fn counts(verify: &dyn Fn() -> bool, store: &Store, scope: &AccountScope) -> Option<(i64,i64,i64)> {
     if !verify() { return None; }
-    let db = store.connection().ok()?;
+    let db = store.analytics_connection().ok()?;
     let result = db.query_row(
         "SELECT (SELECT count(*) FROM messages WHERE platform=?1 AND account_id=?2),
                 (SELECT count(*) FROM conversations WHERE platform=?1 AND account_id=?2),

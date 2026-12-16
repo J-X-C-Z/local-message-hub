@@ -1001,7 +1001,7 @@ fn list_group_members(
     let query = opt_text(args, "q", 0, 200)?.unwrap_or_default();
     let limit = int_or(args, "limit", 1, 100, 20)?;
     let offset = int_or(args, "offset", 0, 100_000, 0)?;
-    let db = store.connection().map_err(|_| "Local query failed.")?;
+    let db = store.analytics_connection().map_err(|_| "Local query failed.")?;
     let pattern = escape_like(&query);
     let mut stmt = db
         .prepare(
@@ -1089,7 +1089,7 @@ fn list_accounts(
     }
     let limit = int_or(args, "limit", 1, 100, 100)?;
     let offset = int_or(args, "offset", 0, 100_000, 0)?;
-    let db = store.connection().map_err(|_| "Local query failed.")?;
+    let db = store.analytics_connection().map_err(|_| "Local query failed.")?;
     let mut items = if let Some(scope) = scope {
         let present = account_scopes(&db, &scope.platform, &scope.account_id)
             .map_err(|_| "Local query failed.")?
@@ -1123,7 +1123,7 @@ fn list_sources(
     store: &Store,
 ) -> Result<Value, &'static str> {
     only(args, &[])?;
-    let db = store.connection().map_err(|_| "Local query failed.")?;
+    let db = store.analytics_connection().map_err(|_| "Local query failed.")?;
     let (platform, account) = match scope {
         Some(scope) => (scope.platform.as_str(), scope.account_id.as_str()),
         None => ("all", ""),
@@ -1180,7 +1180,7 @@ fn get_source_status(
     is_live: bool,
 ) -> Result<Value, &'static str> {
     let (platform, account) = status_filters(args, scope)?;
-    let db = store.connection().map_err(|_| "Local query failed.")?;
+    let db = store.analytics_connection().map_err(|_| "Local query failed.")?;
     let (query_platform, query_account) = match scope {
         Some(scope) => (scope.platform.as_str(), scope.account_id.as_str()),
         None => (platform.as_str(), account.as_str()),
@@ -1633,7 +1633,7 @@ fn list_relationship_footprint(
     }
     let limit = int_or(args, "limit", 1, 100, 50)?;
     let offset = int_or(args, "offset", 0, 10_000, 0)?;
-    let db = store.connection().map_err(|_| "Local query failed.")?;
+    let db = store.analytics_connection().map_err(|_| "Local query failed.")?;
     let mut filters = vec!["m.timestamp>=?".to_owned(), "m.timestamp<=?".to_owned()];
     let mut values = vec![
         rusqlite::types::Value::Integer(lower),

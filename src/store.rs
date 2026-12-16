@@ -357,6 +357,11 @@ impl Store {
         self.connection_with_budget(Some(Duration::from_secs(3)))
     }
 
+    /// Bounded multi-table analytics budget under concurrent local workloads.
+    pub(crate) fn analytics_connection(&self) -> Result<Connection> {
+        self.connection_with_budget(Some(Duration::from_secs(15)))
+    }
+
     fn connection_with_budget(&self, budget: Option<Duration>) -> Result<Connection> {
         let db = match &self.location {
             StoreLocation::Snapshot(uri) => Connection::open_with_flags(

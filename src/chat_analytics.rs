@@ -106,7 +106,7 @@ pub(crate) fn profiles(
     } else {
         ""
     };
-    let mut db = store.connection()?;
+    let mut db = store.analytics_connection()?;
     let snapshot = db.transaction()?;
     // Before grouping or paging, cap input and fail closed on overflow. No sender,
     // message body, or conversation title is even selected by this query.
@@ -179,7 +179,7 @@ pub(crate) fn self_sent_daily(
 ) -> Result<Value, StoreError> {
     check_scope(&scope, query.platform.as_deref(), query.account_id.as_deref())?;
     let (lower, upper) = bounds(query.start.as_deref(), query.end.as_deref())?;
-    let db = store.connection()?;
+    let db = store.analytics_connection()?;
     daily(&db, &scope, lower, upper)
 }
 
