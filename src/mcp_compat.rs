@@ -1949,7 +1949,13 @@ fn read_cache_html(root: &Path, wanted: &str) -> Option<String> {
             };
             key
         } else {
-            entry[96..96 + length as usize].to_vec()
+            let Some(end) = 96usize.checked_add(length as usize) else {
+                continue;
+            };
+            if end > entry.len() {
+                continue;
+            }
+            entry[96..end].to_vec()
         };
         let Some(found) = url_re.find(&key) else {
             continue;
@@ -2360,6 +2366,23 @@ mod tests {
         assert_eq!(text, "Hello & world");
         assert!(normalize_wechat_url("https://example.com/s/x").is_none());
         assert!(normalize_wechat_url("https://mp.weixin.qq.com/s?__biz=1").is_some());
+    }
+
+    #[test]
+    fn article_cache_rejects_oversized_inline_key_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut data = vec![0_u8; 8192 + 256];
+        data[0..4].copy_from_slice(&0xC104CAC3_u32.to_le_bytes());
+        data[12..16].copy_from_slice(&256_u32.to_le_bytes());
+        let entry = &mut data[8192..8448];
+        entry[20..24].copy_from_slice(&0_i32.to_le_bytes());
+        entry[32..36].copy_from_slice(&500_i32.to_le_bytes());
+        entry[36..40].copy_from_slice(&0_u32.to_le_bytes());
+        std::fs::write(root.join("data_1"), data).unwrap();
+        assert!(
+            read_cache_html(root, "https://mp.weixin.qq.com/s/example").is_none()
+        );
     }
 
     #[test]
