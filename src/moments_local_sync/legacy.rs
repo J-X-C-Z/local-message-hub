@@ -62,15 +62,8 @@ struct RawPostPayload {
 }
 
 fn open_legacy(source: &Path) -> Result<Connection> {
-    let meta = fs::symlink_metadata(source).map_err(|_| Error::Source)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() { return Err(Error::Source); }
-    let conn = Connection::open_with_flags(
-        source,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ).map_err(|_| Error::Source)?;
-    conn.pragma_update(None, "query_only", "ON").map_err(|_| Error::Source)?;
-    conn.busy_timeout(std::time::Duration::from_secs(2)).map_err(|_| Error::Source)?;
-    Ok(conn)
+    crate::legacy_import::hub::open_readonly_immutable(source)
+        .map_err(|_| Error::Source)
 }
 
 fn legacy_table_exists(conn: &Connection, table: &str) -> bool {

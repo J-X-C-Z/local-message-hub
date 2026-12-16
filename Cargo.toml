@@ -16,7 +16,7 @@ rustls = { version = "=0.23.46", default-features = false, features = ["ring", "
 zeroize = "=1.9.1"
 hex = "=0.4.3"
 regex = "=1.13.1"
-rusqlite = { version = "=0.32.1", features = ["bundled", "hooks", "limits"] }
+rusqlite = { version = "=0.32.1", features = ["bundled", "hooks", "limits", "backup"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["raw_value"] }
 sha2 = "=0.10.9"

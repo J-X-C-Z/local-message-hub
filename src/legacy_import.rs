@@ -91,6 +91,7 @@ impl LegacyTextRow {
 // native staging/import plan.
 pub(crate) mod preflight;
 pub(crate) mod csv;
+pub mod hub;
 
 #[derive(Serialize)]
 pub struct Preview {

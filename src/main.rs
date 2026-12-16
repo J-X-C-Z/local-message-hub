@@ -1246,6 +1246,57 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
                 .map_err(io::Error::other)?;
             println!("{}", serde_json::to_string(&report)?);
         }
+        Some(command @ ("preview-legacy-hub" | "import-legacy-hub")) => {
+            use local_message_hub_rs::legacy_import::hub::{self, Options};
+            let (mut source, mut target, mut confirm) = (None, None, None);
+            let mut options = Options::default();
+            let mut account_map = None;
+            while let Some(key) = args.next() {
+                match key.to_str() {
+                    Some("--sample-nonempty-text") => options.sample_nonempty_text = true,
+                    _ => {
+                        let value = args.next().ok_or_else(|| invalid(USAGE))?;
+                        match key.to_str() {
+                            Some("--source") if source.is_none() => source = Some(PathBuf::from(value)),
+                            Some("--target") if target.is_none() => target = Some(PathBuf::from(value)),
+                            Some("--platforms") if options.platforms.is_empty() => {
+                                options.platforms = value.to_string_lossy().split(',')
+                                    .map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned).collect();
+                            }
+                            Some("--max-messages-per-platform") if options.max_messages_per_platform.is_none() => {
+                                options.max_messages_per_platform = Some(
+                                    value.to_string_lossy().parse::<usize>().map_err(|_| invalid(USAGE))?);
+                            }
+                            Some("--account-map") if account_map.is_none() => account_map = Some(PathBuf::from(value)),
+                            Some("--batch-size") if options.batch_size == 0 => {
+                                options.batch_size = value.to_string_lossy().parse::<usize>().map_err(|_| invalid(USAGE))?;
+                            }
+                            Some("--max-batches") if options.max_batches.is_none() => {
+                                options.max_batches = Some(value.to_string_lossy().parse::<usize>().map_err(|_| invalid(USAGE))?);
+                            }
+                            Some("--confirm") if command == "import-legacy-hub" && confirm.is_none() => {
+                                confirm = Some(value.into_string().map_err(|_| invalid(USAGE))?);
+                            }
+                            _ => return Err(invalid(USAGE).into()),
+                        }
+                    }
+                }
+            }
+            let source = source.ok_or_else(|| invalid(USAGE))?;
+            let target = target.ok_or_else(|| invalid(USAGE))?;
+            if let Some(path) = account_map {
+                let bytes = std::fs::read(&path)?;
+                options.account_map = serde_json::from_slice(&bytes)?;
+            }
+            let output = if command == "preview-legacy-hub" {
+                if confirm.is_some() { return Err(invalid(USAGE).into()); }
+                serde_json::to_string(&hub::preview(&source, &target, &options)?)?
+            } else {
+                let confirm = confirm.ok_or_else(|| invalid(USAGE))?;
+                serde_json::to_string(&hub::commit(&source, &target, &confirm, &options)?)?
+            };
+            println!("{output}");
+        }
         Some("sync-moments") => {
             let (mut live_dir, mut moments_cfg, mut cache_dir) = (None, None, None);
             while let Some(key) = args.next() {

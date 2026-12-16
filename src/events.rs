@@ -163,6 +163,7 @@ pub struct MessageMeta {
     pub media_url: Option<String>,
     pub file_name: Option<String>,
     pub raw_type: Option<String>,
+    pub preview: Option<String>,
     pub extra: Option<String>,
 }
 
@@ -900,6 +901,17 @@ impl EventStore {
         self.ingest_with_policy(crate::eml_import::PRODUCER,request,true,false,None,None)
     }
 
+    /// Offline historical migration: append-only messages with metadata and
+    /// without rewriting already-migrated conversation projections.
+    pub(crate) fn import_migration_batch(&self, producer: &str, request: IngestRequest,
+        scope: &AccountScope, meta: &[MessageMeta]) -> Result<IngestReceipt> {
+        if meta.len() != request.messages.len() || !request.matches_account(scope) {
+            return Err(EventError::BadRequest("migration batch scope mismatch"));
+        }
+        self.ingest_with_policy_inner(producer, request, true, false, Some(scope),
+            Some(Progress::Migration), ingest_digest, Some(meta))
+    }
+
     pub(crate) fn import_email_live(&self, request: IngestRequest, scope: &AccountScope,
         advance: &crate::email_local_sync::EmailAdvance) -> Result<IngestReceipt> {
         if scope.platform != "email" || request.messages.len() != 1
@@ -1071,15 +1083,17 @@ impl EventStore {
                 )?;
             }
         }
-        let tip_query = conversation_tip_query(&tx, offline, guarded, !touched.is_empty());
-        for ((platform, account, conversation), added) in touched {
-            update_conversation(&tx, platform, account, conversation, added, tip_query, reuse)?;
-            if matches!(producer,crate::telegram_import::PRODUCER|crate::eml_import::PRODUCER) {
-                let kind = if platform == "email" || conversation.starts_with("tg:user:") { "private" } else { "group" };
-                let changed = tx.execute(
-                    "UPDATE conversations SET kind=? WHERE platform=? AND account_id=? AND id=?
-                     AND (kind IS NULL OR kind=?)", (kind,platform,account,conversation,kind))?;
-                if changed != 1 { return Err(EventError::Conflict); }
+        if !matches!(progress, Some(Progress::Migration)) {
+            let tip_query = conversation_tip_query(&tx, offline, guarded, !touched.is_empty());
+            for ((platform, account, conversation), added) in touched {
+                update_conversation(&tx, platform, account, conversation, added, tip_query, reuse)?;
+                if matches!(producer,crate::telegram_import::PRODUCER|crate::eml_import::PRODUCER) {
+                    let kind = if platform == "email" || conversation.starts_with("tg:user:") { "private" } else { "group" };
+                    let changed = tx.execute(
+                        "UPDATE conversations SET kind=? WHERE platform=? AND account_id=? AND id=?
+                         AND (kind IS NULL OR kind=?)", (kind,platform,account,conversation,kind))?;
+                    if changed != 1 { return Err(EventError::Conflict); }
+                }
             }
         }
         receipt.checkpoint = checkpoint_for(&tx, scope)?;
@@ -1231,6 +1245,7 @@ enum Progress<'a> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     ReadonlyImap(&'a crate::imap_readonly_import::Advance),
     EmailLive(&'a crate::email_local_sync::EmailAdvance),
+    Migration,
 }
 
 fn scoped_producer(plugin_id: &str, scope: &AccountScope) -> Result<String> {
@@ -1380,7 +1395,7 @@ fn upsert(tx: &Connection, producer: &str, m: &NormalizedMessage, append_only: b
         MessageFit::WouldRevise=>{
             if let Some(meta) = meta {
                 write_repeated(tx, reuse,
-                    "UPDATE messages SET sender_id=?,sender_name=?,timestamp=?,text=?,type=?,media_url=?,file_name=?,raw_type=?,extra=?
+                    "UPDATE messages SET sender_id=?,sender_name=?,timestamp=?,text=?,type=?,media_url=?,file_name=?,raw_type=?,extra=?,preview=COALESCE(?,preview)
                      WHERE platform=? AND account_id=? AND id=?",
                     params![
                         m.sender_id,
@@ -1392,6 +1407,7 @@ fn upsert(tx: &Connection, producer: &str, m: &NormalizedMessage, append_only: b
                         meta.file_name,
                         meta.raw_type,
                         meta.extra,
+                        meta.preview,
                         m.platform,
                         m.account_id,
                         m.message_id
@@ -1423,11 +1439,12 @@ fn upsert(tx: &Connection, producer: &str, m: &NormalizedMessage, append_only: b
             let media_url = meta.and_then(|x| x.media_url.as_deref());
             let file_name = meta.and_then(|x| x.file_name.as_deref());
             let raw_type = meta.and_then(|x| x.raw_type.as_deref());
+            let preview = meta.and_then(|x| x.preview.as_deref());
             let extra = meta.and_then(|x| x.extra.as_deref());
             write_repeated(tx, reuse,
-                "INSERT INTO messages(platform,account_id,id,conversation_id,sender_id,sender_name,timestamp,type,text,is_self,media_url,file_name,raw_type,extra)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                params![m.platform,m.account_id,m.message_id,m.conversation_id,m.sender_id,m.sender_name,m.timestamp,msg_type,m.text,m.is_self,media_url,file_name,raw_type,extra],
+                "INSERT INTO messages(platform,account_id,id,conversation_id,sender_id,sender_name,timestamp,type,text,is_self,media_url,file_name,raw_type,preview,extra)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![m.platform,m.account_id,m.message_id,m.conversation_id,m.sender_id,m.sender_name,m.timestamp,msg_type,m.text,m.is_self,media_url,file_name,raw_type,preview,extra],
             )?;
             write_repeated(tx, reuse,
                 "INSERT INTO native_owners(platform,account_id,message_id,producer,title) VALUES (?,?,?,?,?)",

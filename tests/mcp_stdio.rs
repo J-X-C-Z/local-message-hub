@@ -1092,6 +1092,7 @@ fn live_read_batch_recent_messages_and_rich_media_fields() {
                     media_url: Some("/cache/timetable.png".into()),
                     file_name: Some("timetable.png".into()),
                     raw_type: Some("2".into()),
+                    preview: None,
                     extra: Some(json!({"local_path": "/cache/timetable.png"}).to_string()),
                 },
                 MessageMeta {
@@ -1099,6 +1100,7 @@ fn live_read_batch_recent_messages_and_rich_media_fields() {
                     media_url: Some("https://example.com/hw".into()),
                     file_name: None,
                     raw_type: Some("10".into()),
+                    preview: None,
                     extra: Some(json!({"card": {"title": "作业通知", "url": "https://example.com/hw"}}).to_string()),
                 },
             ],
