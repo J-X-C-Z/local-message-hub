@@ -4,6 +4,11 @@ $bin = Join-Path $root "target\release\local-message-hub-rs.exe"
 $live = Join-Path $root ".data\live"
 $grants = Join-Path $root ".data\plugins.json"
 $bridgeScript = Join-Path $root ".data\lmh_rs_http_mcp.py"
+$desktopTokenFile = Join-Path $root ".data\desktop.token"
+$bridgeTokenFile = Join-Path $root ".data\mcp-bridge.token"
+$embeddingModel = Join-Path $root ".data\models\tencent-ailab-zh-d200-35k.vec"
+$indexScript = Join-Path $root "scripts\index-live-messages.py"
+$indexLog = Join-Path $root ".data\index-watchdog.log"
 $outLog = Join-Path $root ".data\hub-rs.out.log"
 $errLog = Join-Path $root ".data\hub-rs.err.log"
 $bridgeOutLog = Join-Path $root ".data\http-mcp.stdout.log"
@@ -190,6 +195,53 @@ function Ensure-Bridge {
     throw "HTTP MCP bridge did not become healthy at $bridgeHealthUrl"
 }
 
+function Update-IncrementalIndex {
+    if (-not (Test-Path -LiteralPath $desktopTokenFile)) {
+        return
+    }
+    $token = (Get-Content -LiteralPath $desktopTokenFile -Raw).Trim()
+    try {
+        $raw = (& curl.exe --noproxy "*" --fail -sS -m 10 `
+            -H "Authorization: Bearer $token" http://127.0.0.1:8766/api/v1/status `
+            2>$null | Out-String).Trim()
+    } catch {
+        return
+    }
+    if ($LASTEXITCODE -ne 0 -or -not $raw) {
+        return
+    }
+    $status = $raw | ConvertFrom-Json
+    $total = [int64]$status.total_messages
+    if ($total -le [int64]$status.fts_indexed_count -and
+        $total -le [int64]$status.vector_indexed_count) {
+        return
+    }
+
+    $indexArgs = @(
+        "-B", $indexScript,
+        "--exe", $bin,
+        "--live", $live,
+        "--grants", $grants,
+        "--plugin-id", "local.http-bridge",
+        "--embedding-model", $embeddingModel,
+        "--token-file", $bridgeTokenFile,
+        "--batch", "500",
+        "--sleep", "0.2",
+        "--idle-retries", "3"
+    )
+    try {
+        & $bridgePython @indexArgs *>> $indexLog
+    } catch {
+        Add-Content -LiteralPath $indexLog `
+            -Value ("{0} incremental index retry needed" -f (Get-Date).ToString("s"))
+        return
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Add-Content -LiteralPath $indexLog `
+            -Value ("{0} incremental index retry needed; exit={1}" -f (Get-Date).ToString("s"), $LASTEXITCODE)
+    }
+}
+
 $mutex = New-Object System.Threading.Mutex($false, "Local\LocalMessageHub-Rust-Watchdog")
 $acquired = $false
 try {
@@ -205,6 +257,7 @@ if (-not $acquired) {
 try {
     Ensure-Live
     Ensure-Bridge
+    Update-IncrementalIndex
 } finally {
     $mutex.ReleaseMutex()
     $mutex.Dispose()
