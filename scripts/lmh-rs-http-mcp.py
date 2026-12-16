@@ -12,8 +12,10 @@ import hashlib
 import hmac
 import json
 import logging
+import mimetypes
 import os
 import queue
+import re
 import secrets
 import sqlite3
 import stat
@@ -34,17 +36,55 @@ MAX_MEDIA_LINKS = 512
 MAX_SERVED_MEDIA = 32 * 1024 * 1024
 MAX_INLINE_MEDIA = 2 * 1024 * 1024
 REMOTE_MEDIA_HOSTS = ("qpic.cn", "qq.com", "weixin.qq.com", "wecom.qq.com", "qlogo.cn")
+MEDIA_TOOLS = {
+    "list_media",
+    "get_attachment",
+    "download_attachment",
+    "get_contact_avatar",
+    "get_qq_cache_resource",
+    "list_qq_cache_resources",
+    "get_qq_forward_attachment",
+    "list_qq_forward_attachments",
+    "get_wechat_source_media",
+    "list_wechat_source_media",
+}
+PRIVATE_MEDIA_KEYS = {
+    "_media_url",
+    "_extra",
+    "media_url",
+    "extra",
+    "local_path",
+    "path",
+    "cdn_url",
+}
 MEDIA_LINKS: dict[str, dict] = {}
 MEDIA_LOCK = threading.Lock()
 QQ_PIC_INDEX: dict[str, Path] = {}
 QQ_PIC_AT = 0.0
 QQ_PIC_LOCK = threading.Lock()
+ATTACHMENT_INDEX: dict[str, Path] = {}
+ATTACHMENT_AT = 0.0
+ATTACHMENT_LOCK = threading.Lock()
 MEDIA_CACHE = Path(os.environ.get(
     "LMH_MEDIA_CACHE", str(Path(__file__).with_name("media-resolution.sqlite3"))
 ))
 MEDIA_CACHE_LOCK = threading.Lock()
 MEDIA_CACHE_READY = False
 WECHAT_IMAGE_KEY: bytes | None = None
+MEDIA_ROOTS: list[Path] | None = None
+
+
+def _load_wechat_image_key() -> bytes | None:
+    value = os.environ.get("LMH_WECHAT_IMAGE_KEY", "").strip()
+    if not value:
+        return None
+    if len(value) == 32 and all(ch in "0123456789abcdefABCDEF" for ch in value):
+        key = bytes.fromhex(value)
+    elif len(value) == 16 and value.isascii() and value.isprintable():
+        key = value.encode("ascii")
+    else:
+        raise SystemExit("wechat_image_key_invalid")
+    return key if len(key) == 16 else None
 
 
 def _sniff_image(data: bytes) -> tuple[str, str] | None:
@@ -61,9 +101,106 @@ def _sniff_image(data: bytes) -> tuple[str, str] | None:
     return None
 
 
+def _sniff_mime(data: bytes, path: Path | None = None) -> str:
+    image = _sniff_image(data)
+    if image:
+        return image[0]
+    if data.startswith(b"%PDF-"):
+        return "application/pdf"
+    if data.startswith(b"PK\x03\x04"):
+        return "application/zip"
+    if data.startswith(b"#!AMR"):
+        return "audio/amr"
+    if data.startswith((b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")):
+        return "audio/mpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return "audio/wav"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return "video/mp4"
+    if len(data) >= 188 and data[0] == 0x47:
+        return "video/mp2t"
+    if path is not None:
+        guessed = mimetypes.guess_type(str(path))[0]
+        if guessed:
+            return guessed
+    return "application/octet-stream"
+
+
+def _item_extra(item: dict) -> dict:
+    for key in ("_extra", "extra"):
+        value = item.get(key)
+        if isinstance(value, dict):
+            return value
+    return {}
+
+
+def _item_media_url(item: dict) -> str | None:
+    for key in ("_media_url", "media_url"):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _media_identity(item: dict) -> str:
+    message_id = str(item.get("message_id") or item.get("id") or "")
+    try:
+        index = int(item.get("attachment_index") or 0)
+    except (TypeError, ValueError):
+        index = 0
+    return f"{message_id}#{index}" if index else message_id
+
+
+def _allowed_media_roots() -> list[Path]:
+    global MEDIA_ROOTS
+    if MEDIA_ROOTS is not None:
+        return MEDIA_ROOTS
+    configured = os.environ.get("LMH_MEDIA_ROOTS")
+    if configured:
+        roots = [Path(value) for value in configured.split(os.pathsep) if value]
+    else:
+        home = Path(os.environ.get("USERPROFILE", str(Path.home())))
+        roots = [
+            home / "Documents" / "xwechat_files",
+            home / "Documents" / "Tencent Files",
+            home / "Documents" / "WXWork",
+            MEDIA_CACHE.parent,
+        ]
+    return roots
+
+
+def _safe_local_path(value: str | Path) -> Path | None:
+    try:
+        path = Path(value)
+        if not path.is_absolute():
+            return None
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return None
+    for root in _allowed_media_roots():
+        try:
+            canonical_root = root.resolve(strict=True)
+            relative = resolved.relative_to(canonical_root)
+        except (OSError, ValueError):
+            continue
+        current = canonical_root
+        try:
+            for part in relative.parts:
+                current = current / part
+                junction = getattr(os.path, "isjunction", lambda _: False)
+                if current.is_symlink() or junction(current):
+                    return None
+            metadata = resolved.stat()
+        except OSError:
+            return None
+        if stat.S_ISREG(metadata.st_mode) and metadata.st_size <= MAX_SERVED_MEDIA:
+            return resolved
+    return None
+
+
 def _local_media_path(item: dict) -> Path | None:
-    extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
-    candidates = [item.get("media_url"), extra.get("local_path"), extra.get("path")]
+    extra = _item_extra(item)
+    candidates = [_item_media_url(item), extra.get("local_path"), extra.get("path")]
     for candidate in candidates:
         if not isinstance(candidate, str) or not candidate.strip():
             continue
@@ -77,12 +214,9 @@ def _local_media_path(item: dict) -> Path | None:
             continue
         else:
             path = Path(value)
-        try:
-            info = path.stat()
-        except OSError:
-            continue
-        if path.is_absolute() and stat.S_ISREG(info.st_mode):
-            return path
+        safe = _safe_local_path(path)
+        if safe is not None:
+            return safe
     return None
 
 
@@ -120,8 +254,8 @@ def _refresh_qq_pic_index() -> None:
 def _qq_pic_path(item: dict) -> Path | None:
     if item.get("platform") != "qq" or item.get("type") not in ("image", "sticker"):
         return None
-    extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
-    for candidate in (item.get("media_url"), extra.get("local_path")):
+    extra = _item_extra(item)
+    for candidate in (_item_media_url(item), extra.get("local_path")):
         if not isinstance(candidate, str) or not candidate.strip():
             continue
         name = Path(candidate.strip()).name
@@ -132,15 +266,17 @@ def _qq_pic_path(item: dict) -> Path | None:
         with QQ_PIC_LOCK:
             _refresh_qq_pic_index()
             path = QQ_PIC_INDEX.get(name.lower())
-        if path is not None and path.is_file():
-            return path
+        if path is not None:
+            safe = _safe_local_path(path)
+            if safe is not None:
+                return safe
     return None
 
 
 def _qq_cdn_url(item: dict) -> str | None:
     if item.get("platform") != "qq" or item.get("type") not in ("image", "sticker"):
         return None
-    for candidate in (item.get("media_url"), item.get("file_name")):
+    for candidate in (_item_media_url(item), item.get("file_name")):
         if not isinstance(candidate, str):
             continue
         stem, dot, ext = candidate.strip().rpartition(".")
@@ -179,7 +315,7 @@ def _cache_get(message_id: str) -> tuple[str, str, str | None, int | None] | Non
     if not row or row[4] <= int(time.time()):
         return None
     kind, value, mime, size, _ = row
-    if kind == "path" and not Path(value).is_file():
+    if kind == "path" and _safe_local_path(value) is None:
         return None
     return kind, value, mime, size
 
@@ -199,6 +335,63 @@ def _cache_put(message_id: str, kind: str, value: str,
                     "resolved_at=excluded.resolved_at,expires_at=excluded.expires_at",
                     (message_id, kind, value, mime, size, now, now + ttl),
                 )
+
+
+def _local_media_meta(path: Path) -> tuple[str, int] | None:
+    try:
+        safe = _safe_local_path(path)
+        if safe is None:
+            return None
+        size = safe.stat().st_size
+        with safe.open("rb") as stream:
+            head = stream.read(65536)
+    except OSError:
+        return None
+    return _sniff_mime(head, safe), size
+
+
+def _refresh_attachment_index() -> None:
+    global ATTACHMENT_AT
+    now = time.time()
+    if now - ATTACHMENT_AT < 60:
+        return
+    index: dict[str, Path] = {}
+    skip = {"logs", "log", ".git", "node_modules", "__pycache__"}
+    for root in _allowed_media_roots():
+        try:
+            for directory, dirs, files in os.walk(root):
+                dirs[:] = [name for name in dirs if name.lower() not in skip]
+                for name in files:
+                    index.setdefault(name.lower(), Path(directory) / name)
+        except OSError:
+            continue
+    ATTACHMENT_INDEX.clear()
+    ATTACHMENT_INDEX.update(index)
+    ATTACHMENT_AT = now
+
+
+def _attachment_path(item: dict) -> Path | None:
+    extra = _item_extra(item)
+    media_id = str(extra.get("media_id") or "").strip().lower()
+    candidates = []
+    for value in (item.get("file_name"), extra.get("file_name"), _item_media_url(item)):
+        if isinstance(value, str) and value.strip():
+            name = Path(value.strip()).name
+            if name and name == value.strip():
+                candidates.append(name.lower())
+    if len(media_id) == 32 and all(ch in "0123456789abcdef" for ch in media_id):
+        candidates.append(media_id)
+    if not candidates:
+        return None
+    with ATTACHMENT_LOCK:
+        _refresh_attachment_index()
+        for needle in candidates:
+            for name, path in ATTACHMENT_INDEX.items():
+                if name == needle or needle in name:
+                    safe = _safe_local_path(path)
+                    if safe is not None:
+                        return safe
+    return None
 
 
 def _decode_wechat_v2(path: Path) -> tuple[bytes, str] | None:
@@ -236,7 +429,7 @@ def _wechat_local_image(item: dict) -> Path | None:
         return None
     if item.get("type") not in ("image", "sticker", "emoji"):
         return None
-    message_id = str(item.get("id") or "")
+    message_id = str(item.get("message_id") or item.get("id") or "")
     parts = message_id.split(":")
     if len(parts) != 4 or parts[0] != "wx":
         return None
@@ -248,7 +441,7 @@ def _wechat_local_image(item: dict) -> Path | None:
     roots = list(base.glob(f"{account}/msg/attach/{conv_prefix}*/{month}/Img"))
     if not roots:
         roots = list(base.glob(f"*/msg/attach/{conv_prefix}*/{month}/Img"))
-    extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
+    extra = _item_extra(item)
     wanted = str(extra.get("media_id") or "").lower()
     if not wanted:
         return None
@@ -257,7 +450,8 @@ def _wechat_local_image(item: dict) -> Path | None:
         for path in root.glob("*.dat"):
             if path.name.endswith("_t.dat"):
                 continue
-            candidates.append(path)
+            if _safe_local_path(path) is not None:
+                candidates.append(path)
     for path in candidates:
         decoded = _decode_wechat_v2(path)
         if decoded is None:
@@ -276,28 +470,42 @@ def _wechat_local_image(item: dict) -> Path | None:
     return None
 
 
-def _resolve_media(item: dict) -> tuple[str, str, str | None, int | None] | None:
-    message_id = str(item.get("id") or "")
+def _resolve_media(item: dict) -> tuple[str | None, str | None, str | None, int | None, str | None]:
+    message_id = _media_identity(item)
     cached = _cache_get(message_id)
     if cached is not None:
-        return cached
+        return (*cached, None)
     local = _local_media_path(item) or _qq_pic_path(item) or _wechat_local_image(item)
     if local is not None:
-        payload = _read_local_image(local, MAX_SERVED_MEDIA)
+        payload = _local_media_meta(local)
         if payload is not None:
-            data, mime = payload
-            _cache_put(message_id, "path", str(local), mime, len(data))
-            return "path", str(local), mime, len(data)
+            mime, size = payload
+            _cache_put(message_id, "path", str(local), mime, size)
+            return "path", str(local), mime, size, None
+    if (
+        item.get("platform") == "wechat"
+        and item.get("type") in ("image", "sticker", "emoji")
+    ):
+        code = "wechat_image_key_missing" if WECHAT_IMAGE_KEY is None else "wechat_image_v2_unavailable"
+        return None, None, None, None, code
+    if local is None:
+        local = _attachment_path(item)
+    if local is not None:
+        payload = _local_media_meta(local)
+        if payload is not None:
+            mime, size = payload
+            _cache_put(message_id, "path", str(local), mime, size)
+            return "path", str(local), mime, size, None
     remote = _remote_media_url(item) or _qq_cdn_url(item)
     if remote is not None:
         _cache_put(message_id, "url", remote)
-        return "url", remote, None, None
-    return None
+        return "url", remote, None, None, None
+    return None, None, None, None, "media_unavailable"
 
 
 def _remote_media_url(item: dict) -> str | None:
-    extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
-    for candidate in (item.get("media_url"), extra.get("url")):
+    extra = _item_extra(item)
+    for candidate in (_item_media_url(item), extra.get("url")):
         if not isinstance(candidate, str):
             continue
         value = candidate.strip()
@@ -337,13 +545,36 @@ def _fetch_remote_image(value: str, limit: int = MAX_INLINE_MEDIA) -> tuple[byte
 
 def _read_local_image(path: Path, limit: int = MAX_INLINE_MEDIA) -> tuple[bytes, str] | None:
     try:
-        if path.stat().st_size > limit:
+        safe = _safe_local_path(path)
+        if safe is None or safe.stat().st_size > limit:
             return None
-        data = path.read_bytes()
+        data = safe.read_bytes()
     except OSError:
         return None
     sniffed = _sniff_image(data)
     return (data, sniffed[0]) if sniffed else None
+
+
+def _parse_range(value: str | None, size: int) -> tuple[int, int] | None | str:
+    if not value:
+        return None
+    if not value.startswith("bytes=") or "," in value:
+        return "invalid"
+    match = re.fullmatch(r"bytes=(\d*)-(\d*)", value.strip())
+    if not match or size <= 0 or (not match.group(1) and not match.group(2)):
+        return "invalid"
+    if not match.group(1):
+        suffix = int(match.group(2))
+        if suffix <= 0:
+            return "invalid"
+        start = max(0, size - suffix)
+        end = size - 1
+    else:
+        start = int(match.group(1))
+        end = int(match.group(2)) if match.group(2) else size - 1
+    if start < 0 or start >= size or end < start:
+        return "invalid"
+    return start, min(end, size - 1)
 
 
 def _purge_media_links(now: float) -> None:
@@ -354,13 +585,25 @@ def _purge_media_links(now: float) -> None:
         MEDIA_LINKS.pop(next(iter(MEDIA_LINKS)), None)
 
 
-def issue_media_link(kind: str, value: str, ttl: int) -> tuple[str, int]:
+def issue_media_link(
+    kind: str,
+    value: str,
+    ttl: int,
+    mime: str | None = None,
+    file_name: str | None = None,
+) -> tuple[str, int]:
     now = time.time()
     expires = int(now + max(30, ttl))
     token = secrets.token_urlsafe(24)
     with MEDIA_LOCK:
         _purge_media_links(now)
-        MEDIA_LINKS[token] = {"kind": kind, "value": value, "expires": expires}
+        MEDIA_LINKS[token] = {
+            "kind": kind,
+            "value": value,
+            "expires": expires,
+            "mime": mime,
+            "file_name": Path(file_name).name if isinstance(file_name, str) else None,
+        }
     return token, expires
 
 
@@ -384,7 +627,12 @@ def _replace_text_json(result: dict, value: dict) -> None:
             return
 
 
-def enrich_media_result(result: dict, public_origin: str, ttl: int) -> None:
+def enrich_media_result(
+    result: dict,
+    public_origin: str,
+    ttl: int,
+    tool_name: str | None = None,
+) -> None:
     if not isinstance(result, dict) or result.get("isError"):
         return
     content = result.get("content")
@@ -412,18 +660,28 @@ def enrich_media_result(result: dict, public_origin: str, ttl: int) -> None:
         return
     changed = False
     remote_fetches = 0
+    media_tool = tool_name in MEDIA_TOOLS
+    first_error = None
     for item in items:
-        if not isinstance(item, dict) or item.get("type") not in ("image", "sticker", "emoji"):
+        if not isinstance(item, dict):
+            continue
+        image_item = item.get("type") in ("image", "sticker", "emoji")
+        if not media_tool and not image_item:
             continue
         info = item.get("media") if isinstance(item.get("media"), dict) else {}
-        message_id = str(item.get("id") or "")
-        resolved = _resolve_media(item)
-        if resolved is not None:
-            kind, value, mime_hint, size_hint = resolved
-            token, expires = issue_media_link(kind, value, ttl)
-        else:
-            token = expires = None
+        message_id = str(item.get("message_id") or item.get("id") or "")
+        kind, value, mime_hint, size_hint, error = _resolve_media(item)
+        token = expires = None
+        if kind is not None and value is not None:
+            token, expires = issue_media_link(
+                kind,
+                value,
+                ttl,
+                mime_hint,
+                item.get("file_name") if media_tool else None,
+            )
         if token is not None:
+            info["available"] = True
             info["download_url"] = f"{public_origin.rstrip('/')}/media/{token}"
             info["download_expires_at"] = expires
             if kind == "url":
@@ -432,8 +690,13 @@ def enrich_media_result(result: dict, public_origin: str, ttl: int) -> None:
                 info["mime_type"] = mime_hint
             if size_hint:
                 info["size"] = size_hint
-        if not info.get("inline"):
-            if resolved is None:
+        elif error:
+            info["available"] = False
+            info["error"] = error
+            if first_error is None:
+                first_error = error
+        if not media_tool and image_item and not info.get("inline"):
+            if kind is None or value is None:
                 payload = None
             elif kind == "path":
                 payload = _read_local_image(Path(value))
@@ -454,7 +717,25 @@ def enrich_media_result(result: dict, public_origin: str, ttl: int) -> None:
                 info["mime_type"] = mime
                 info["size"] = len(data)
         item["media"] = info
+        if media_tool:
+            for key in list(item):
+                if key in PRIVATE_MEDIA_KEYS or key.startswith("_private"):
+                    item.pop(key, None)
         changed = True
+    if media_tool and first_error is not None and not any(
+        isinstance(item.get("media"), dict) and item["media"].get("download_url")
+        for item in items if isinstance(item, dict)
+    ):
+        structured["error"] = {"code": first_error}
+        if tool_name in {
+            "get_attachment",
+            "download_attachment",
+            "get_contact_avatar",
+            "get_qq_cache_resource",
+            "get_qq_forward_attachment",
+            "get_wechat_source_media",
+        }:
+            result["isError"] = True
     if changed:
         if not text_only:
             result["structuredContent"] = structured
@@ -480,7 +761,7 @@ class RustMcp:
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=dict(os.environ, LMH_PLUGIN_TOKEN=self.token),
+            env=dict(os.environ, LMH_PLUGIN_TOKEN=self.token, LMH_RS_MEDIA_PRIVATE="1"),
             bufsize=1,
         )
         self.lines = queue.Queue()
@@ -603,17 +884,25 @@ def make_handler(bridge: RustMcp, remote_token: str, public_origin: str, media_t
 
         def _send_media(self, status: int, data: bytes | None = None,
                         mime: str = "application/octet-stream", expires: int = 0,
-                        head: bool = False) -> None:
+                        head: bool = False, file_name: str | None = None,
+                        extra_headers: dict[str, str] | None = None) -> None:
             body = data or b""
             self.send_response(status)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Accept-Ranges", "bytes")
             self.send_header("Cache-Control",
                              f"private, max-age={max(0, min(60, expires - int(time.time())))}")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
-            if status == 200:
-                self.send_header("Content-Disposition", "inline")
+            if status in (200, 206):
+                if mime.startswith("image/"):
+                    self.send_header("Content-Disposition", "inline")
+                else:
+                    name = re.sub(r'[^A-Za-z0-9._ -]', "_", Path(file_name or "attachment.bin").name)
+                    self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+            for name, value in (extra_headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             if body and not head:
                 self.wfile.write(body)
@@ -647,13 +936,62 @@ def make_handler(bridge: RustMcp, remote_token: str, public_origin: str, media_t
             if entry is None or entry["expires"] <= time.time():
                 return self._send_media(404, head=head)
             if entry["kind"] == "path":
-                payload = _read_local_image(Path(entry["value"]), MAX_SERVED_MEDIA)
+                path = _safe_local_path(entry["value"])
+                if path is None:
+                    return self._send_media(404, head=head)
+                try:
+                    size = path.stat().st_size
+                    if size > MAX_SERVED_MEDIA:
+                        return self._send_media(404, head=head)
+                    with path.open("rb") as stream:
+                        head_bytes = stream.read(65536)
+                    mime = entry.get("mime") or _sniff_mime(head_bytes, path)
+                    selected = _parse_range(self.headers.get("Range"), size)
+                    if selected == "invalid":
+                        return self._send_media(
+                            416,
+                            head=head,
+                            mime=mime,
+                            expires=entry["expires"],
+                            extra_headers={"Content-Range": f"bytes */{size}"},
+                        )
+                    if isinstance(selected, tuple):
+                        start, end = selected
+                        with path.open("rb") as stream:
+                            stream.seek(start)
+                            data = stream.read(end - start + 1)
+                        return self._send_media(
+                            206,
+                            data,
+                            mime,
+                            entry["expires"],
+                            head=head,
+                            file_name=entry.get("file_name"),
+                            extra_headers={"Content-Range": f"bytes {start}-{end}/{size}"},
+                        )
+                    return self._send_media(
+                        200,
+                        path.read_bytes(),
+                        mime,
+                        entry["expires"],
+                        head=head,
+                        file_name=entry.get("file_name"),
+                    )
+                except OSError:
+                    return self._send_media(404, head=head)
             else:
                 payload = _fetch_remote_image(entry["value"], MAX_SERVED_MEDIA)
             if payload is None:
                 return self._send_media(404, head=head)
             data, mime = payload
-            return self._send_media(200, data, mime, entry["expires"], head=head)
+            return self._send_media(
+                200,
+                data,
+                mime,
+                entry["expires"],
+                head=head,
+                file_name=entry.get("file_name"),
+            )
 
         def do_POST(self) -> None:
             if self.path != "/mcp":
@@ -704,7 +1042,11 @@ def make_handler(bridge: RustMcp, remote_token: str, public_origin: str, media_t
                 response = {"jsonrpc": "2.0", "id": message["id"],
                             "error": {"code": -32000, "message": str(error)}}
             if method == "tools/call" and isinstance(response.get("result"), dict):
-                enrich_media_result(response["result"], public_origin, media_ttl)
+                tool_name = None
+                params = message.get("params")
+                if isinstance(params, dict) and isinstance(params.get("name"), str):
+                    tool_name = params["name"]
+                enrich_media_result(response["result"], public_origin, media_ttl, tool_name)
             return self._send(200, response)
 
     return Handler
@@ -723,19 +1065,11 @@ def main() -> None:
                         default=os.environ.get("LMH_RS_PUBLIC_ORIGIN", "https://hub.jxcz.top"))
     parser.add_argument("--media-ttl", type=int,
                         default=int(os.environ.get("LMH_RS_MEDIA_TTL", "900")))
-    parser.add_argument("--wechat-image-key",
-                        default=os.environ.get("LMH_WECHAT_IMAGE_KEY", ""))
     parser.add_argument("--log", type=Path)
     args = parser.parse_args()
 
     global WECHAT_IMAGE_KEY
-    if args.wechat_image_key:
-        try:
-            WECHAT_IMAGE_KEY = bytes.fromhex(args.wechat_image_key)
-        except ValueError:
-            WECHAT_IMAGE_KEY = args.wechat_image_key.encode("ascii")[:16]
-        if len(WECHAT_IMAGE_KEY) != 16:
-            raise SystemExit("--wechat-image-key must be 16 bytes or 32 hex characters")
+    WECHAT_IMAGE_KEY = _load_wechat_image_key()
 
     data = args.data
     log_path = args.log or data / "http-mcp.log"

@@ -1,5 +1,6 @@
 use crate::{
     events::EventStore,
+    media,
     message_index::{self, Embeddings, Scope},
     mcp_incoming, mcp_metadata, mcp_scoped,
     mcp_sync::{self, LiveSyncConfig},
@@ -683,6 +684,9 @@ fn serve_archive(
                 if is_live_read && plugin.permissions.contains(&Permission::McpSync) {
                     tools.push(mcp_sync::definition(structured, scope));
                 }
+                for tool in media::TOOLS.iter().copied().filter(|tool| tool.permitted(&plugin)) {
+                    tools.push(tool.definition(structured, scope));
+                }
                 result(id, json!({"tools":tools}))
             }
             "tools/list" | "ping" => error(id, -32602, "Invalid params."),
@@ -786,6 +790,31 @@ fn call(
         };
         let reads = plugin.permissions.contains(&Permission::Messages);
         return match mcp_sync::call(&args, events, sync_config, scope, embeddings, reads) {
+            Ok(value) => tool_result(id, value, structured, false),
+            Err(message) => tool_error(id, message),
+        };
+    }
+    if let Some(tool) = media::TOOLS.iter().copied().find(|tool| tool.name() == name) {
+        if !tool.permitted(plugin) {
+            return error(id, -32602, "Unknown or ungranted tool.");
+        }
+        if let Some(scope) = scope {
+            if args.get("platform").and_then(Value::as_str).is_some_and(|v| v != scope.platform)
+                || args.get("account_id").and_then(Value::as_str).is_some_and(|v| v != scope.account_id)
+            {
+                return tool_error(id, "Invalid or ungranted account scope.");
+            }
+            args.insert("platform".into(), json!(scope.platform));
+            args.insert("account_id".into(), json!(scope.account_id));
+        }
+        let parsed = match tool.decode_args(&args, scope) {
+            Ok(value) => value,
+            Err(message) => return tool_error(id, message),
+        };
+        if !verify() {
+            return tool_error(id, "Archive is no longer available.");
+        }
+        return match media::call(tool, &parsed, store) {
             Ok(value) => tool_result(id, value, structured, false),
             Err(message) => tool_error(id, message),
         };

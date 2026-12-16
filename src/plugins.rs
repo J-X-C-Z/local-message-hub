@@ -315,7 +315,8 @@ impl Plugins {
                     } else if permissions.contains(&Permission::McpConversationNote) {
                         permissions.len() != 1
                     } else {
-                        permissions.iter().any(|p| !matches!(p, Permission::Messages | Permission::McpSources | Permission::McpPrompts | Permission::McpSync))
+                        permissions.iter().any(|p| !matches!(p, Permission::Messages | Permission::Media | Permission::McpSources | Permission::McpPrompts | Permission::McpSync))
+                            || (permissions.contains(&Permission::Media) && !permissions.contains(&Permission::Messages))
                             || (!permissions.contains(&Permission::Messages)
                                 && !permissions.contains(&Permission::McpSync)
                                 && (!permissions.contains(&Permission::McpSources) || permissions.contains(&Permission::McpPrompts)))
@@ -380,9 +381,17 @@ impl Plugins {
                 return Err(ConfigError::Invalid);
             }
             let ingestion = permissions.contains(&Permission::Ingest);
-            if (permissions.contains(&Permission::MessageExport) || permissions.contains(&Permission::Media))
+            if permissions.contains(&Permission::MessageExport)
                 && (grant.kind != PluginKind::Desktop || grant.account_scope.is_none()
                     || !permissions.contains(&Permission::Messages))
+            {
+                return Err(ConfigError::Invalid);
+            }
+            if permissions.contains(&Permission::Media)
+                && (!permissions.contains(&Permission::Messages)
+                    || !matches!(grant.kind, PluginKind::Desktop | PluginKind::Tool | PluginKind::ScopedTool)
+                    || (matches!(grant.kind, PluginKind::Desktop | PluginKind::ScopedTool)
+                        && grant.account_scope.is_none()))
             {
                 return Err(ConfigError::Invalid);
             }
@@ -590,9 +599,12 @@ mod tests {
         let mut incoming = grant.clone();
         incoming["permissions"]=json!(["mcp.incoming.read"]);
         assert!(parses(incoming));
+        let mut media = grant.clone();
+        media["permissions"]=json!(["messages.read","media.read"]);
+        assert!(parses(media));
         for permissions in [
             json!([]), json!(["mcp.incoming.read","messages.read"]), json!(["mcp.prompts.read"]), json!(["mcp.sources.read","mcp.prompts.read"]),
-            json!(["messages.read","media.read"]), json!(["messages.read","events.read"]),
+            json!(["media.read"]), json!(["messages.read","events.read"]),
             json!(["messages.read","messages.unknown"]), json!(["messages.read","messages.ingest"])
         ] {
             let mut bad = grant.clone();

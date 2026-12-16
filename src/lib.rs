@@ -6,6 +6,7 @@ mod source_jobs_http;
 pub mod host;
 pub mod live_http;
 mod message_index;
+mod media;
 pub mod mcp;
 mod mcp_media;
 #[cfg(target_os="linux")]

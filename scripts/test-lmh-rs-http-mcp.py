@@ -11,6 +11,7 @@ import time
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 SPEC = importlib.util.spec_from_file_location(
     "lmh_http_mcp", Path(__file__).with_name("lmh-rs-http-mcp.py")
@@ -29,6 +30,10 @@ class BridgeMediaTests(unittest.TestCase):
         BRIDGE.MEDIA_LINKS.clear()
         BRIDGE.QQ_PIC_INDEX.clear()
         BRIDGE.QQ_PIC_AT = 0
+        BRIDGE.ATTACHMENT_INDEX.clear()
+        BRIDGE.ATTACHMENT_AT = 0
+        BRIDGE.MEDIA_ROOTS = None
+        BRIDGE.WECHAT_IMAGE_KEY = None
         self.cache_dir = tempfile.TemporaryDirectory()
         BRIDGE.MEDIA_CACHE = Path(self.cache_dir.name) / "media-cache.sqlite3"
         BRIDGE.MEDIA_CACHE_READY = False
@@ -40,6 +45,7 @@ class BridgeMediaTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             image = Path(directory) / "image.png"
             image.write_bytes(PNG_1X1)
+            BRIDGE.MEDIA_ROOTS = [Path(directory)]
             value = {
                 "items": [
                     {
@@ -133,6 +139,31 @@ class BridgeMediaTests(unittest.TestCase):
                     os.environ["USERPROFILE"] = previous_user
             self.assertIsNotNone(resolved)
             self.assertEqual(resolved.read_bytes(), plain)
+            token, _ = BRIDGE.issue_media_link("path", str(resolved), 60, "image/png", "image.png")
+
+            class FakeBridge:
+                def request(self, message):
+                    return {"jsonrpc": "2.0", "id": message["id"], "result": {}}
+
+                def notify(self, message):
+                    pass
+
+            server = ThreadingHTTPServer(
+                ("127.0.0.1", 0),
+                BRIDGE.make_handler(FakeBridge(), "test-token", "http://127.0.0.1", 60),
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1])
+                connection.request("GET", f"/media/{token}")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(hashlib.sha256(response.read()).hexdigest(), hashlib.sha256(plain).hexdigest())
+                connection.close()
+            finally:
+                server.shutdown()
+                server.server_close()
 
     def test_qq_filename_resolves_against_local_pic_cache(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -141,6 +172,7 @@ class BridgeMediaTests(unittest.TestCase):
             cached.write_bytes(PNG_1X1)
             previous = os.environ.get("LMH_QQ_PIC_ROOTS")
             os.environ["LMH_QQ_PIC_ROOTS"] = directory
+            BRIDGE.MEDIA_ROOTS = [Path(directory)]
             try:
                 item = {
                     "platform": "qq",
@@ -181,6 +213,7 @@ class BridgeMediaTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             image = Path(directory) / "image.png"
             image.write_bytes(PNG_1X1)
+            BRIDGE.MEDIA_ROOTS = [Path(directory)]
             value = {
                 "items": [
                     {"id": "img-1", "type": "image", "media_url": str(image),
@@ -225,6 +258,131 @@ class BridgeMediaTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_generic_media_link_serves_ranges_and_hides_local_locator(self):
+        class FakeBridge:
+            def request(self, message):
+                return {"jsonrpc": "2.0", "id": message["id"], "result": {}}
+
+            def notify(self, message):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            BRIDGE.MEDIA_ROOTS = [Path(directory)]
+            data = b"\x00\x00\x00\x18ftypmp420123456789abcdefghijklmnop"
+            video = Path(directory) / "clip.mp4"
+            video.write_bytes(data)
+            value = {
+                "items": [{
+                    "id": "m1", "message_id": "m1", "platform": "qq",
+                    "account_id": "acct", "conversation_id": "room",
+                    "type": "video", "kind": "video", "file_name": "clip.mp4",
+                    "_media_url": str(video), "_extra": {},
+                    "media": {"kind": "video", "available": False},
+                }]
+            }
+            result = {
+                "content": [{"type": "text", "text": json.dumps(value)}],
+                "structuredContent": value,
+                "isError": False,
+            }
+            BRIDGE.enrich_media_result(result, "https://hub.example", 60, "download_attachment")
+            item = result["structuredContent"]["items"][0]
+            self.assertNotIn("_media_url", item)
+            self.assertNotIn("_extra", item)
+            self.assertNotIn(str(video), json.dumps(result["structuredContent"]))
+            url = item["media"]["download_url"]
+            token = url.rsplit("/", 1)[-1]
+            server = ThreadingHTTPServer(
+                ("127.0.0.1", 0),
+                BRIDGE.make_handler(FakeBridge(), "test-token", "http://127.0.0.1", 60),
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1])
+                connection.request("GET", f"/media/{token}", headers={"Range": "bytes=4-13"})
+                ranged = connection.getresponse()
+                self.assertEqual(ranged.status, 206)
+                self.assertEqual(ranged.read(), data[4:14])
+                self.assertEqual(ranged.getheader("Content-Range"), f"bytes 4-13/{len(data)}")
+                connection.request("GET", f"/media/{token}")
+                full = connection.getresponse()
+                self.assertEqual(full.status, 200)
+                self.assertEqual(hashlib.sha256(full.read()).hexdigest(), hashlib.sha256(data).hexdigest())
+                BRIDGE.MEDIA_LINKS[token]["expires"] = int(time.time()) - 1
+                connection.request("GET", f"/media/{token}")
+                expired = connection.getresponse()
+                self.assertEqual(expired.status, 404)
+                expired.read()
+                connection.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_media_roots_reject_traversal_symlinks_and_oversize(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "root"
+            root.mkdir()
+            BRIDGE.MEDIA_ROOTS = [root]
+            inside = root / "ok.png"
+            inside.write_bytes(PNG_1X1)
+            outside = Path(directory) / "outside.png"
+            outside.write_bytes(PNG_1X1)
+            self.assertIsNotNone(BRIDGE._safe_local_path(inside))
+            self.assertIsNone(BRIDGE._safe_local_path(root / ".." / "outside.png"))
+            with mock.patch.object(Path, "is_symlink", return_value=True):
+                self.assertIsNone(BRIDGE._safe_local_path(inside))
+            previous = BRIDGE.MAX_SERVED_MEDIA
+            BRIDGE.MAX_SERVED_MEDIA = 4
+            try:
+                self.assertIsNone(BRIDGE._safe_local_path(inside))
+            finally:
+                BRIDGE.MAX_SERVED_MEDIA = previous
+
+    def test_missing_wechat_key_is_explicit_and_does_not_leak_locator(self):
+        with tempfile.TemporaryDirectory() as directory:
+            BRIDGE.MEDIA_ROOTS = [Path(directory)]
+            value = {
+                "items": [{
+                    "id": "wx:abcdef123456:message_0.db:1", "platform": "wechat",
+                    "account_id": "acct", "conversation_id": "room", "type": "image",
+                    "kind": "image", "file_name": "private.png",
+                    "_media_url": "secret-local-value",
+                    "_extra": {"media_id": "deadbeef" * 4},
+                    "media": {"kind": "image", "available": False},
+                }]
+            }
+            result = {
+                "content": [{"type": "text", "text": json.dumps(value)}],
+                "structuredContent": value,
+                "isError": False,
+            }
+            BRIDGE.enrich_media_result(result, "https://hub.example", 60, "download_attachment")
+            item = result["structuredContent"]["items"][0]
+            self.assertTrue(result["isError"])
+            self.assertEqual(item["media"]["error"], "wechat_image_key_missing")
+            self.assertEqual(result["structuredContent"]["error"]["code"], "wechat_image_key_missing")
+            serialized = json.dumps(result)
+            self.assertNotIn("secret-local-value", serialized)
+            self.assertNotIn("_extra", serialized)
+
+    def test_key_comes_only_from_environment_not_plaintext_cli_option(self):
+        source = Path(BRIDGE.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("--wechat-image-key", source)
+        for line in source.splitlines():
+            if "logging." in line or "print(" in line or "write_stdin" in line:
+                self.assertNotIn("WECHAT_IMAGE_KEY", line)
+        previous = os.environ.get("LMH_WECHAT_IMAGE_KEY")
+        test_key = "A1b2C3d4E5f6G7h8"
+        os.environ["LMH_WECHAT_IMAGE_KEY"] = test_key
+        try:
+            self.assertEqual(BRIDGE._load_wechat_image_key(), test_key.encode("ascii"))
+        finally:
+            if previous is None:
+                os.environ.pop("LMH_WECHAT_IMAGE_KEY", None)
+            else:
+                os.environ["LMH_WECHAT_IMAGE_KEY"] = previous
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ $outLog = Join-Path $root ".data\hub-rs.out.log"
 $errLog = Join-Path $root ".data\hub-rs.err.log"
 $bridgeOutLog = Join-Path $root ".data\http-mcp.stdout.log"
 $bridgeErrLog = Join-Path $root ".data\http-mcp.err.log"
+$wechatImageKeyFile = Join-Path $root ".data\secrets\wechat-image-key.dpapi"
 
 $legacyCandidates = @(Get-ChildItem -LiteralPath (Join-Path $env:USERPROFILE "Documents\ChatGPT") `
     -Directory | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName "webui") })
@@ -147,6 +148,63 @@ function Test-BridgeHealth {
     }
 }
 
+function Get-WechatImageKey {
+    Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
+    $candidates = @()
+    if (Test-Path -LiteralPath $wechatImageKeyFile) {
+        $candidates += $wechatImageKeyFile
+    }
+    $account = $null
+    if (Test-Path -LiteralPath $wechatCfg) {
+        try {
+            $account = [string]((Get-Content -LiteralPath $wechatCfg -Raw | ConvertFrom-Json).account)
+        } catch {
+            $account = $null
+        }
+    }
+    if ($account) {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $digest = ([System.BitConverter]::ToString(
+                $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($account))
+            ) -replace '-', '').ToLowerInvariant()
+        } finally {
+            $sha.Dispose()
+        }
+        $legacyKeyFile = Join-Path $legacyRoot ".local\integrations\wechat\cache\image_keys\$digest.dpapi"
+        if (Test-Path -LiteralPath $legacyKeyFile) {
+            $candidates += $legacyKeyFile
+        }
+    }
+    foreach ($candidate in $candidates) {
+        try {
+            $bytes = [System.Security.Cryptography.ProtectedData]::Unprotect(
+                [System.IO.File]::ReadAllBytes($candidate),
+                $null,
+                [System.Security.Cryptography.DataProtectionScope]::CurrentUser
+            )
+            $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+            try {
+                $value = $text | ConvertFrom-Json
+                if ($value.key -and (-not $value.account_id -or -not $account -or $value.account_id -eq $account)) {
+                    $key = [string]$value.key
+                    if ($key.Length -eq 16 -and $key -match '^[\x20-\x7E]{16}$') {
+                        return $key
+                    }
+                }
+            } catch {
+                $key = [string]$text
+                if ($bytes.Length -eq 16 -and $key.Length -eq 16 -and $key -match '^[\x20-\x7E]{16}$') {
+                    return $key
+                }
+            }
+        } catch {
+            continue
+        }
+    }
+    return $null
+}
+
 function Ensure-Bridge {
     if (Test-BridgeHealth) {
         return
@@ -180,9 +238,24 @@ function Ensure-Bridge {
         "--public-origin", "https://hub.jxcz.top",
         "--media-ttl", "900"
     )
-    Start-Process -FilePath $bridgePython -ArgumentList $cliArgs -WorkingDirectory $root `
-        -WindowStyle Hidden -RedirectStandardOutput $bridgeOutLog `
-        -RedirectStandardError $bridgeErrLog | Out-Null
+    $previousKey = $env:LMH_WECHAT_IMAGE_KEY
+    $injectedKey = $false
+    try {
+        if (-not $previousKey) {
+            $key = Get-WechatImageKey
+            if ($key) {
+                $env:LMH_WECHAT_IMAGE_KEY = $key
+                $injectedKey = $true
+            }
+        }
+        Start-Process -FilePath $bridgePython -ArgumentList $cliArgs -WorkingDirectory $root `
+            -WindowStyle Hidden -RedirectStandardOutput $bridgeOutLog `
+            -RedirectStandardError $bridgeErrLog | Out-Null
+    } finally {
+        if ($injectedKey) {
+            Remove-Item Env:LMH_WECHAT_IMAGE_KEY -ErrorAction SilentlyContinue
+        }
+    }
     for ($attempt = 0; $attempt -lt 40; $attempt++) {
         if (Test-BridgeHealth) {
             return

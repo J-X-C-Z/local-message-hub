@@ -194,7 +194,14 @@ fn read_inline_image(
     if meta.len() > MAX_SOURCE_BYTES {
         return Ok(None);
     }
-    let bytes = std::fs::read(path).map_err(|_| "unreadable")?;
+    let mut bytes = std::fs::read(path).map_err(|_| "unreadable")?;
+    if sniff(&bytes).is_none() && bytes.starts_with(b"\x07\x08V2\x08\x07") {
+        let key = crate::media::WeChatImageKey::from_env().map_err(|error| error)?;
+        let Some(key) = key else {
+            return Err("wechat_image_key_missing");
+        };
+        bytes = crate::media::decode_wechat_v2(&bytes, &key).map_err(|error| error.code())?;
+    }
     let Some((mime, format)) = sniff(&bytes) else {
         return Err("unsupported_format");
     };
