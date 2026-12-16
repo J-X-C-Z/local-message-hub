@@ -403,20 +403,37 @@ impl Store {
         if ready != 5 {
             return Err(StoreError::Schema);
         }
-        let total_messages: i64 = db.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
-        let fts_indexed_count = if table_exists(&db, "native_message_fts_docsize")? {
-            db.query_row("SELECT COUNT(*) FROM native_message_fts_docsize", [], |r| r.get(0))?
+        let total_messages: i64 = if index_exists(&db, "native_messages_order")? {
+            db.query_row(
+                "SELECT COUNT(*) FROM messages INDEXED BY native_messages_order",
+                [],
+                |r| r.get(0),
+            )?
+        } else {
+            db.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?
+        };
+        let fts_indexed_count = if table_exists(&db, "native_message_fts")? {
+            db.query_row("SELECT COUNT(*) FROM native_message_fts", [], |r| r.get(0))?
         } else if table_exists(&db, "messages_fts_docsize")? {
             db.query_row("SELECT COUNT(*) FROM messages_fts_docsize", [], |r| r.get(0))?
         } else {
             0
         };
         let vector_indexed_count = if table_exists(&db, "native_message_embeddings")? {
-            db.query_row(
-                "SELECT COUNT(*) FROM native_message_embeddings WHERE model_id IS NOT NULL",
-                [],
-                |r| r.get(0),
-            )?
+            if index_exists(&db, "native_message_embeddings_model")? {
+                db.query_row(
+                    "SELECT COUNT(*) FROM native_message_embeddings
+                     INDEXED BY native_message_embeddings_model WHERE model_id IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )?
+            } else {
+                db.query_row(
+                    "SELECT COUNT(*) FROM native_message_embeddings WHERE model_id IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )?
+            }
         } else {
             0
         };
@@ -1389,6 +1406,14 @@ fn has_legacy_fts(db: &Connection) -> rusqlite::Result<bool> {
 fn table_exists(db: &Connection, name: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+        [name],
+        |r| r.get(0),
+    )
+}
+
+fn index_exists(db: &Connection, name: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?)",
         [name],
         |r| r.get(0),
     )
