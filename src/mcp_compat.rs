@@ -670,52 +670,110 @@ fn account_scopes(
     .collect()
 }
 
-fn status_item(db: &Connection, scope: &AccountScope, is_live: bool) -> Value {
-    let count = |sql: &str| -> Option<i64> {
-        db.query_row(sql, params![scope.platform, scope.account_id], |r| r.get(0))
-            .ok()
-    };
-    let messages = count("SELECT COUNT(*) FROM messages WHERE platform=?1 AND account_id=?2");
-    let conversations =
-        count("SELECT COUNT(*) FROM conversations WHERE platform=?1 AND account_id=?2");
-    let contacts = count("SELECT COUNT(*) FROM contacts WHERE platform=?1 AND account_id=?2");
-    let counts_ok = messages.is_some() && conversations.is_some() && contacts.is_some();
-    let messages = messages.unwrap_or(0);
-    let conversations = conversations.unwrap_or(0);
-    let contacts = contacts.unwrap_or(0);
-    let has_tables = table_exists(db, "native_message_fts").unwrap_or(false)
-        && table_exists(db, "native_message_embeddings").unwrap_or(false);
-    let coverage = if has_tables {
-        let fts: rusqlite::Result<i64> = db.query_row(
-            "SELECT COUNT(*) FROM native_message_embeddings e
-             JOIN native_message_fts f ON f.rowid=e.index_id
-             WHERE e.platform=?1 AND e.account_id=?2",
-            params![scope.platform, scope.account_id],
-            |r| r.get(0),
-        );
-        let vector: rusqlite::Result<i64> = db.query_row(
-            "SELECT COUNT(*) FROM native_message_embeddings
-             WHERE platform=?1 AND account_id=?2 AND model_id IS NOT NULL",
-            params![scope.platform, scope.account_id],
-            |r| r.get(0),
-        );
-        fts.ok().zip(vector.ok())
+struct StatusCounts {
+    platform: String,
+    account_id: String,
+    messages: i64,
+    conversations: i64,
+    contacts: i64,
+    fts_indexed: i64,
+    vector_indexed: i64,
+}
+
+fn has_index_tables(db: &Connection) -> rusqlite::Result<bool> {
+    Ok(table_exists(db, "native_message_fts")?
+        && table_exists(db, "native_message_embeddings")?)
+}
+
+fn status_rows(
+    db: &Connection,
+    platform_filter: &str,
+    account_filter: &str,
+    has_index: bool,
+    limit: i64,
+) -> rusqlite::Result<Vec<StatusCounts>> {
+    let emb_cte = if has_index {
+        ", emb AS MATERIALIZED (
+            SELECT platform,account_id,
+                   SUM(CASE WHEN content_hash IS NOT NULL THEN 1 ELSE 0 END) AS fts_indexed,
+                   SUM(CASE WHEN model_id IS NOT NULL THEN 1 ELSE 0 END) AS vector_indexed
+            FROM native_message_embeddings
+            WHERE (?1='all' OR platform=?1) AND (?2='' OR account_id=?2)
+            GROUP BY platform,account_id
+         )"
     } else {
-        None
+        ""
     };
-    let has_error = !counts_ok || (has_tables && coverage.is_none());
-    let error_code = if !counts_ok {
-        Some("account_counts_unavailable")
-    } else if has_tables && coverage.is_none() {
-        Some("coverage_unavailable")
+    let emb_join = if has_index {
+        " LEFT JOIN emb ON emb.platform=accounts.platform AND emb.account_id=accounts.account_id"
     } else {
-        None
+        ""
     };
-    let error = error_code.map(|code| match code {
-        "account_counts_unavailable" => "account counts unavailable",
-        _ => "index coverage unavailable",
-    });
-    let (fts_indexed, vector_indexed) = coverage.unwrap_or((0, 0));
+    let (fts_column, vector_column) = if has_index {
+        (
+            "COALESCE(emb.fts_indexed,0)",
+            "COALESCE(emb.vector_indexed,0)",
+        )
+    } else {
+        ("0", "0")
+    };
+    let sql = format!(
+        "WITH msg AS MATERIALIZED (
+             SELECT platform,account_id,COUNT(*) AS n FROM messages
+             WHERE (?1='all' OR platform=?1) AND (?2='' OR account_id=?2)
+             GROUP BY platform,account_id
+         ), conv AS MATERIALIZED (
+             SELECT platform,account_id,COUNT(*) AS n FROM conversations
+             WHERE (?1='all' OR platform=?1) AND (?2='' OR account_id=?2)
+             GROUP BY platform,account_id
+         ), cont AS MATERIALIZED (
+             SELECT platform,account_id,COUNT(*) AS n FROM contacts
+             WHERE (?1='all' OR platform=?1) AND (?2='' OR account_id=?2)
+             GROUP BY platform,account_id
+         ){emb_cte}, accounts AS (
+             SELECT platform,account_id FROM msg
+             UNION SELECT platform,account_id FROM conv
+             UNION SELECT platform,account_id FROM cont
+         )
+         SELECT accounts.platform,accounts.account_id,
+                COALESCE(msg.n,0),COALESCE(conv.n,0),COALESCE(cont.n,0),
+                {fts_column},{vector_column}
+         FROM accounts
+         LEFT JOIN msg ON msg.platform=accounts.platform AND msg.account_id=accounts.account_id
+         LEFT JOIN conv ON conv.platform=accounts.platform AND conv.account_id=accounts.account_id
+         LEFT JOIN cont ON cont.platform=accounts.platform AND cont.account_id=accounts.account_id
+         {emb_join}
+         ORDER BY accounts.platform COLLATE BINARY,accounts.account_id COLLATE BINARY
+         LIMIT ?3"
+    );
+    let mut stmt = db.prepare(&sql)?;
+    stmt.query_map(params![platform_filter, account_filter, limit], |r| {
+        Ok(StatusCounts {
+            platform: r.get(0)?,
+            account_id: r.get(1)?,
+            messages: r.get(2)?,
+            conversations: r.get(3)?,
+            contacts: r.get(4)?,
+            fts_indexed: r.get(5)?,
+            vector_indexed: r.get(6)?,
+        })
+    })?
+    .collect()
+}
+
+fn status_json(
+    platform: &str,
+    account_id: &str,
+    counts: Option<&StatusCounts>,
+    is_live: bool,
+    has_index: bool,
+    query_error: bool,
+) -> Value {
+    let messages = counts.map_or(0, |value| value.messages);
+    let conversations = counts.map_or(0, |value| value.conversations);
+    let contacts = counts.map_or(0, |value| value.contacts);
+    let fts_indexed = counts.map_or(0, |value| value.fts_indexed);
+    let vector_indexed = counts.map_or(0, |value| value.vector_indexed);
     let ratio = |value: i64| {
         if messages == 0 {
             1.0
@@ -723,6 +781,13 @@ fn status_item(db: &Connection, scope: &AccountScope, is_live: bool) -> Value {
             ((value as f64 / messages as f64) * 1_000_000.0).round() / 1_000_000.0
         }
     };
+    let has_error = query_error;
+    let error_code = if has_error {
+        Some("coverage_unavailable")
+    } else {
+        None
+    };
+    let error = has_error.then_some("local coverage query unavailable");
     let state = if has_error {
         "partial"
     } else if is_live {
@@ -731,8 +796,8 @@ fn status_item(db: &Connection, scope: &AccountScope, is_live: bool) -> Value {
         "unknown"
     };
     json!({
-        "platform":scope.platform,
-        "account_id":scope.account_id,
+        "platform":platform,
+        "account_id":account_id,
         "state":state,
         "last_sync":Value::Null,
         "has_error":has_error,
@@ -741,20 +806,47 @@ fn status_item(db: &Connection, scope: &AccountScope, is_live: bool) -> Value {
         "message_count":messages,
         "conversation_count":conversations,
         "contact_count":contacts,
-        "fts_enabled":has_tables,
+        "fts_enabled":has_index,
         "fts_indexed_count":fts_indexed,
         "vector_indexed_count":vector_indexed,
         "total_messages":messages,
         "coverage":{
-            "available":coverage.is_some(),
+            "available":has_index && !has_error,
             "total_messages":messages,
             "fts_indexed_count":fts_indexed,
             "vector_indexed_count":vector_indexed,
             "fts_coverage":ratio(fts_indexed),
             "vector_coverage":ratio(vector_indexed),
-            "index_complete":coverage.is_some() && fts_indexed>=messages && vector_indexed>=messages
+            "index_complete":has_index && !has_error && fts_indexed>=messages && vector_indexed>=messages
         }
     })
+}
+
+fn status_item(db: &Connection, scope: &AccountScope, is_live: bool) -> Value {
+    let index_result = has_index_tables(db);
+    let has_index = index_result.as_ref().copied().unwrap_or(false);
+    let index_error = index_result.is_err();
+    match status_rows(db, &scope.platform, &scope.account_id, has_index, 1) {
+        Ok(mut rows) => {
+            let counts = rows.pop();
+            status_json(
+                &scope.platform,
+                &scope.account_id,
+                counts.as_ref(),
+                is_live,
+                has_index,
+                index_error,
+            )
+        }
+        Err(_) => status_json(
+            &scope.platform,
+            &scope.account_id,
+            None,
+            is_live,
+            has_index,
+            true,
+        ),
+    }
 }
 
 pub(crate) fn scoped_status(
@@ -910,50 +1002,30 @@ fn list_group_members(
     let limit = int_or(args, "limit", 1, 100, 20)?;
     let offset = int_or(args, "offset", 0, 100_000, 0)?;
     let db = store.connection().map_err(|_| "Local query failed.")?;
-    let exists: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages
-                 WHERE platform=?1 AND account_id=?2 AND conversation_id=?3)
-             OR EXISTS(SELECT 1 FROM conversations
-                 WHERE platform=?1 AND account_id=?2 AND id=?3)",
-            params![scope.platform, scope.account_id, conversation],
-            |r| r.get(0),
-        )
-        .map_err(|_| "Local query failed.")?;
-    if !exists {
-        return Ok(json!({"items":[],"total":0,"has_more":false}));
-    }
-    let raw_rows: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM (SELECT 1 FROM messages
-             WHERE platform=?1 AND account_id=?2 AND conversation_id=?3 LIMIT ?4)",
-            params![scope.platform, scope.account_id, conversation, MAX_ROWS + 1],
-            |r| r.get(0),
-        )
-        .map_err(|_| "Local query failed.")?;
-    if raw_rows > MAX_ROWS {
-        return Err("Result exceeds the response budget; use a smaller page.");
-    }
     let pattern = escape_like(&query);
-    let total: i64 = db
-        .query_row(
-            "SELECT COUNT(DISTINCT sender_id) FROM messages
-             WHERE platform=?1 AND account_id=?2 AND conversation_id=?3
-               AND sender_id IS NOT NULL AND sender_id<>''
-               AND (?4='' OR sender_id LIKE ?5 ESCAPE '\\' OR COALESCE(sender_name,'') LIKE ?5 ESCAPE '\\')",
-            params![scope.platform, scope.account_id, conversation, query, pattern],
-            |r| r.get(0),
-        )
-        .map_err(|_| "Local query failed.")?;
     let mut stmt = db
         .prepare(
-            "SELECT sender_id,MAX(sender_name) FROM messages
-             WHERE platform=?1 AND account_id=?2 AND conversation_id=?3
-               AND sender_id IS NOT NULL AND sender_id<>''
-               AND (?4='' OR sender_id LIKE ?5 ESCAPE '\\' OR COALESCE(sender_name,'') LIKE ?5 ESCAPE '\\')
-             GROUP BY sender_id
-             ORDER BY COALESCE(MAX(sender_name),'') COLLATE NOCASE,sender_id
-             LIMIT ?6 OFFSET ?7",
+            "WITH sample AS MATERIALIZED (
+                 SELECT sender_id,sender_name FROM messages
+                 WHERE platform=?1 AND account_id=?2 AND conversation_id=?3
+                 LIMIT ?8
+             ), budget AS (SELECT COUNT(*) AS n FROM sample),
+             filtered AS (
+                 SELECT sender_id,MAX(sender_name) AS name FROM sample
+                 WHERE (SELECT n FROM budget)<=?9
+                   AND sender_id IS NOT NULL AND sender_id<>''
+                   AND (?4='' OR sender_id LIKE ?5 ESCAPE '\\'
+                        OR COALESCE(sender_name,'') LIKE ?5 ESCAPE '\\')
+                 GROUP BY sender_id
+             ), counted AS (SELECT COUNT(*) AS total FROM filtered),
+             page AS (
+                 SELECT sender_id,name FROM filtered
+                 ORDER BY COALESCE(name,'') COLLATE NOCASE,sender_id
+                 LIMIT ?6 OFFSET ?7
+             )
+             SELECT budget.n,counted.total,page.sender_id,page.name
+             FROM budget CROSS JOIN counted LEFT JOIN page ON 1=1
+             ORDER BY COALESCE(page.name,'') COLLATE NOCASE,page.sender_id",
         )
         .map_err(|_| "Local query failed.")?;
     let rows = stmt
@@ -965,14 +1037,32 @@ fn list_group_members(
                 query,
                 pattern,
                 limit + 1,
-                offset
+                offset,
+                MAX_ROWS + 1,
+                MAX_ROWS
             ],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
         )
         .map_err(|_| "Local query failed.")?;
-    let mut members = rows
+    let rows = rows
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|_| "Local query failed.")?;
+    let raw_rows = rows.first().map_or(0, |row| row.0);
+    let total = rows.first().map_or(0, |row| row.1);
+    if raw_rows > MAX_ROWS {
+        return Err("Result exceeds the response budget; use a smaller page.");
+    }
+    let mut members = rows
+        .into_iter()
+        .filter_map(|(_, _, id, name)| id.map(|id| (id, name)))
+        .collect::<Vec<_>>();
     let has_more = members.len() > limit as usize;
     members.truncate(limit as usize);
     Ok(json!({
@@ -1034,32 +1124,49 @@ fn list_sources(
 ) -> Result<Value, &'static str> {
     only(args, &[])?;
     let db = store.connection().map_err(|_| "Local query failed.")?;
-    let count = |table: &str, platform: &str, account: Option<&str>| -> i64 {
-        db.query_row(
-            &format!(
-                "SELECT COUNT(*) FROM {table} WHERE platform=?1 AND (?2 IS NULL OR account_id=?2)"
-            ),
-            params![platform, account],
-            |r| r.get(0),
-        )
-        .unwrap_or(0)
+    let (platform, account) = match scope {
+        Some(scope) => (scope.platform.as_str(), scope.account_id.as_str()),
+        None => ("all", ""),
     };
+    let rows = status_rows(&db, platform, account, false, MAX_ACCOUNTS as i64 + 1)
+        .map_err(|_| "Local query failed.")?;
+    if rows.len() > MAX_ACCOUNTS {
+        return Err("Result exceeds the response budget; use a smaller page.");
+    }
     if let Some(scope) = scope {
+        let empty = StatusCounts {
+            platform: scope.platform.clone(),
+            account_id: scope.account_id.clone(),
+            messages: 0,
+            conversations: 0,
+            contacts: 0,
+            fts_indexed: 0,
+            vector_indexed: 0,
+        };
+        let counts = rows.first().unwrap_or(&empty);
         return Ok(json!({"items":[{
             "platform":scope.platform,"account_id":scope.account_id,
-            "message_count":count("messages",&scope.platform,Some(&scope.account_id)),
-            "conversation_count":count("conversations",&scope.platform,Some(&scope.account_id)),
-            "contact_count":count("contacts",&scope.platform,Some(&scope.account_id))
+            "message_count":counts.messages,
+            "conversation_count":counts.conversations,
+            "contact_count":counts.contacts
         }]}));
     }
     let items = EXACT_PLATFORMS
         .iter()
         .map(|platform| {
+            let mut messages = 0;
+            let mut conversations = 0;
+            let mut contacts = 0;
+            for row in rows.iter().filter(|row| row.platform == *platform) {
+                messages += row.messages;
+                conversations += row.conversations;
+                contacts += row.contacts;
+            }
             json!({
                 "platform":platform,
-                "message_count":count("messages",platform,None),
-                "conversation_count":count("conversations",platform,None),
-                "contact_count":count("contacts",platform,None)
+                "message_count":messages,
+                "conversation_count":conversations,
+                "contact_count":contacts
             })
         })
         .collect::<Vec<_>>();
@@ -1074,29 +1181,69 @@ fn get_source_status(
 ) -> Result<Value, &'static str> {
     let (platform, account) = status_filters(args, scope)?;
     let db = store.connection().map_err(|_| "Local query failed.")?;
-    let accounts = if let Some(scope) = scope {
-        vec![(scope.platform.clone(), scope.account_id.clone())]
-    } else {
-        let accounts =
-            account_scopes(&db, &platform, &account).map_err(|_| "Local query failed.")?;
-        if accounts.len() > MAX_ACCOUNTS {
-            return Err("Result exceeds the response budget; use a smaller page.");
-        }
-        accounts
+    let (query_platform, query_account) = match scope {
+        Some(scope) => (scope.platform.as_str(), scope.account_id.as_str()),
+        None => (platform.as_str(), account.as_str()),
     };
-    let items = accounts
-        .into_iter()
-        .map(|(platform, account)| {
-            status_item(
-                &db,
-                &AccountScope {
-                    platform,
-                    account_id: account,
-                },
+    let index_result = has_index_tables(&db);
+    let has_index = index_result.as_ref().copied().unwrap_or(false);
+    let index_error = index_result.is_err();
+    let rows = match status_rows(
+        &db,
+        query_platform,
+        query_account,
+        has_index,
+        MAX_ACCOUNTS as i64 + 1,
+    ) {
+        Ok(rows) => rows,
+        Err(_) => {
+            let items = if query_account.is_empty() && query_platform == "all" {
+                Vec::new()
+            } else {
+                vec![status_json(
+                    query_platform,
+                    query_account,
+                    None,
+                    is_live,
+                    has_index,
+                    true,
+                )]
+            };
+            return Ok(json!({
+                "items":items,"status_scope":"current_archive",
+                "has_error":true,"error_code":"coverage_unavailable",
+                "error":"local coverage query unavailable"
+            }));
+        }
+    };
+    if rows.len() > MAX_ACCOUNTS {
+        return Err("Result exceeds the response budget; use a smaller page.");
+    }
+    let mut items = rows
+        .iter()
+        .map(|counts| {
+            status_json(
+                &counts.platform,
+                &counts.account_id,
+                Some(counts),
                 is_live,
+                has_index,
+                index_error,
             )
         })
         .collect::<Vec<_>>();
+    if items.is_empty()
+        && (scope.is_some() || (query_platform != "all" && !query_account.is_empty()))
+    {
+        items.push(status_json(
+            query_platform,
+            query_account,
+            None,
+            is_live,
+            has_index,
+            index_error,
+        ));
+    }
     Ok(json!({"items":items,"status_scope":"current_archive"}))
 }
 
@@ -1501,32 +1648,6 @@ fn list_relationship_footprint(
         values.push(rusqlite::types::Value::Text(account));
     }
     let where_sql = filters.join(" AND ");
-    let sql = format!(
-        "WITH sample AS MATERIALIZED (
-             SELECT m.platform,m.account_id,m.conversation_id,m.timestamp,m.is_self,m.type,m.raw_type,
-                    c.title,c.kind
-             FROM messages m LEFT JOIN conversations c
-               ON c.platform=m.platform AND c.account_id=m.account_id AND c.id=m.conversation_id
-             WHERE {where_sql} LIMIT ? OFFSET ?
-         )
-         SELECT COUNT(*) FROM sample"
-    );
-    // First bound input rows for the whole filtered range; the outer page uses
-    // a second bounded scan only after the count proves it cannot truncate.
-    let mut probe = db
-        .prepare(&sql)
-        .map_err(|_| "Local query failed.")?;
-    let row_count: i64 = {
-        let mut probe_values = values.clone();
-        probe_values.push(rusqlite::types::Value::Integer(MAX_ROWS + 1));
-        probe_values.push(rusqlite::types::Value::Integer(0));
-        probe
-            .query_row(rusqlite::params_from_iter(probe_values), |r| r.get(0))
-            .map_err(|_| "Local query failed.")?
-    };
-    if row_count > MAX_ROWS {
-        return Err("Result exceeds the response budget; use a smaller page.");
-    }
     let page_sql = format!(
         "WITH sample AS MATERIALIZED (
              SELECT m.platform,m.account_id,m.conversation_id,m.timestamp,m.is_self,m.type,m.raw_type,
@@ -1534,8 +1655,9 @@ fn list_relationship_footprint(
              FROM messages m LEFT JOIN conversations c
                ON c.platform=m.platform AND c.account_id=m.account_id AND c.id=m.conversation_id
              WHERE {where_sql} LIMIT ? OFFSET ?
-         )
-         SELECT platform,account_id,conversation_id,COALESCE(title,conversation_id) AS title,
+         ), budget AS (SELECT COUNT(*) AS n FROM sample),
+         ranked AS (
+             SELECT platform,account_id,conversation_id,COALESCE(title,conversation_id) AS title,
                 COALESCE(kind,'unknown') AS kind,COUNT(*) AS message_count,
                 SUM(CASE WHEN is_self=1 THEN 1 ELSE 0 END) AS sent_count,
                 SUM(CASE WHEN COALESCE(is_self,0)=0 THEN 1 ELSE 0 END) AS received_count,
@@ -1544,10 +1666,18 @@ fn list_relationship_footprint(
                 SUM(CASE WHEN type IN ('image','video','voice','file')
                     AND NOT (platform='wechat' AND COALESCE(raw_type,'') IN ('47','11000'))
                     THEN 1 ELSE 0 END) AS media_count
-         FROM sample
-         GROUP BY platform,account_id,conversation_id
-         ORDER BY last_timestamp DESC,title COLLATE NOCASE,conversation_id
-         LIMIT ? OFFSET ?"
+             FROM sample WHERE (SELECT n FROM budget)<=?
+             GROUP BY platform,account_id,conversation_id
+             ORDER BY last_timestamp DESC,title COLLATE NOCASE,conversation_id
+             LIMIT ? OFFSET ?
+         )
+         SELECT budget.n,ranked.platform,ranked.account_id,ranked.conversation_id,
+                ranked.title,ranked.kind,ranked.message_count,ranked.sent_count,
+                ranked.received_count,ranked.active_days,ranked.first_timestamp,
+                ranked.last_timestamp,ranked.media_count
+         FROM budget LEFT JOIN ranked ON 1=1
+         ORDER BY COALESCE(ranked.last_timestamp,0) DESC,
+                  ranked.title COLLATE NOCASE,ranked.conversation_id"
     );
     let mut stmt = db
         .prepare(&page_sql)
@@ -1555,22 +1685,46 @@ fn list_relationship_footprint(
     let mut page_values = values;
     page_values.push(rusqlite::types::Value::Integer(MAX_ROWS + 1));
     page_values.push(rusqlite::types::Value::Integer(0));
+    page_values.push(rusqlite::types::Value::Integer(MAX_ROWS));
     page_values.push(rusqlite::types::Value::Integer(limit + 1));
     page_values.push(rusqlite::types::Value::Integer(offset));
-    let mut items = stmt
+    let rows = stmt
         .query_map(rusqlite::params_from_iter(page_values), |r| {
-            Ok(json!({
-                "platform":r.get::<_,String>(0)?,"account_id":r.get::<_,String>(1)?,
-                "conversation_id":r.get::<_,String>(2)?,"title":r.get::<_,String>(3)?,
-                "kind":r.get::<_,String>(4)?,"message_count":r.get::<_,i64>(5)?,
-                "sent_count":r.get::<_,i64>(6)?,"received_count":r.get::<_,i64>(7)?,
-                "active_days":r.get::<_,i64>(8)?,"first_timestamp":r.get::<_,i64>(9)?,
-                "last_timestamp":r.get::<_,i64>(10)?,"media_count":r.get::<_,i64>(11)?
-            }))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+                r.get::<_, Option<i64>>(9)?,
+                r.get::<_, Option<i64>>(10)?,
+                r.get::<_, Option<i64>>(11)?,
+                r.get::<_, Option<i64>>(12)?,
+            ))
         })
         .map_err(|_| "Local query failed.")?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|_| "Local query failed.")?;
+    if rows.first().is_some_and(|row| row.0 > MAX_ROWS) {
+        return Err("Result exceeds the response budget; use a smaller page.");
+    }
+    let mut items = rows
+        .into_iter()
+        .filter_map(|row| {
+            let platform = row.1?;
+            Some(json!({
+                "platform":platform,"account_id":row.2?,"conversation_id":row.3?,
+                "title":row.4?,"kind":row.5?,"message_count":row.6?,
+                "sent_count":row.7?,"received_count":row.8?,
+                "active_days":row.9?,"first_timestamp":row.10?,
+                "last_timestamp":row.11?,"media_count":row.12?
+            }))
+        })
+        .collect::<Vec<_>>();
     let has_more = items.len() > limit as usize;
     items.truncate(limit as usize);
     Ok(json!({
@@ -2242,9 +2396,9 @@ mod tests {
             .write_connection()
             .unwrap()
             .execute_batch(
-                "INSERT INTO native_message_embeddings(index_id,platform,account_id,message_id,model_id,vector)
-                 VALUES(1,'wechat','wxid_fixture','a','fixture',X'00'),
-                       (2,'wechat','wxid_fixture','b','fixture',X'00');
+                "INSERT INTO native_message_embeddings(index_id,platform,account_id,message_id,model_id,content_hash,vector)
+                 VALUES(1,'wechat','wxid_fixture','a','fixture',X'00',X'00'),
+                       (2,'wechat','wxid_fixture','b','fixture',X'00',X'00');
                  INSERT INTO native_message_fts(rowid,text) VALUES(1,'one'),(2,'two');",
             )
             .unwrap();
@@ -2512,4 +2666,5 @@ mod tests {
         assert_eq!(status["phase"], "committed");
         assert!(status.get("confirmation").is_none());
     }
+
 }
