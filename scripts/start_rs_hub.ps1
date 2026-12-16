@@ -117,6 +117,7 @@ function Ensure-Live {
 
     $child = Start-Process -FilePath $bin -ArgumentList $cliArgs -WorkingDirectory $root `
         -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru
+    try { $child.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::Normal } catch {}
     for ($attempt = 0; $attempt -lt 40; $attempt++) {
         if (Test-LiveHealth) {
             return
@@ -248,9 +249,10 @@ function Ensure-Bridge {
                 $injectedKey = $true
             }
         }
-        Start-Process -FilePath $bridgePython -ArgumentList $cliArgs -WorkingDirectory $root `
+        $bridge = Start-Process -FilePath $bridgePython -ArgumentList $cliArgs -WorkingDirectory $root `
             -WindowStyle Hidden -RedirectStandardOutput $bridgeOutLog `
-            -RedirectStandardError $bridgeErrLog | Out-Null
+            -RedirectStandardError $bridgeErrLog -PassThru
+        try { $bridge.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::Normal } catch {}
     } finally {
         if ($injectedKey) {
             Remove-Item Env:LMH_WECHAT_IMAGE_KEY -ErrorAction SilentlyContinue
