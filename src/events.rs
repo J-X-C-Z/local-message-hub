@@ -1333,7 +1333,8 @@ pub(crate) enum MessageFit {New, Identical, WouldRevise, Conflict}
 #[derive(Clone,Copy)]
 enum FitProjection {Exact,FrozenWecom}
 
-fn message_fit(tx:&Connection,producer:&str,m:&NormalizedMessage,projection:FitProjection)
+fn message_fit(tx:&Connection,producer:&str,m:&NormalizedMessage,projection:FitProjection,
+    meta: Option<&MessageMeta>)
     ->Result<MessageFit>{
     if matches!(projection,FitProjection::FrozenWecom)
         && (producer!=crate::legacy_import::OFFLINE_PRODUCER || m.platform!="wecom") {
@@ -1341,7 +1342,8 @@ fn message_fit(tx:&Connection,producer:&str,m:&NormalizedMessage,projection:FitP
     }
     let key = (&m.platform, &m.account_id, &m.message_id);
     let mut lookup=tx.prepare_cached(
-        "SELECT o.producer,o.title,m.conversation_id,m.sender_id,m.sender_name,m.timestamp,m.is_self,m.text
+        "SELECT o.producer,o.title,m.conversation_id,m.sender_id,m.sender_name,m.timestamp,m.is_self,m.text,
+                m.type,m.media_url,m.file_name,m.raw_type,m.preview,m.extra
          FROM messages m LEFT JOIN native_owners o
          ON m.platform=o.platform AND m.account_id=o.account_id AND m.id=o.message_id
          WHERE m.platform=? AND m.account_id=? AND m.id=?")?;
@@ -1350,12 +1352,19 @@ fn message_fit(tx:&Connection,producer:&str,m:&NormalizedMessage,projection:FitP
                 platform: m.platform.clone(), account_id: m.account_id.clone(), message_id: m.message_id.clone(),
                 title: r.get(1)?, conversation_id: r.get(2)?, sender_id: r.get(3)?, sender_name: r.get(4)?,
                 timestamp:r.get(5)?, is_self:r.get(6)?, text:r.get(7)?,
-            }))
+            }, (
+                r.get::<_, Option<String>>(8)?.unwrap_or_else(|| "text".to_string()),
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, Option<String>>(11)?,
+                r.get::<_, Option<String>>(12)?,
+                r.get::<_, Option<String>>(13)?,
+            )))
         },
     ).optional()?;
     match prior {
         None=>Ok(MessageFit::New),
-        Some((owner,mut old))=>{
+        Some((owner,mut old,stored_meta))=>{
             if owner.as_deref()!=Some(producer) || old.conversation_id!=m.conversation_id || old.is_self!=m.is_self {
                 return Ok(MessageFit::Conflict);
             }
@@ -1378,7 +1387,17 @@ fn message_fit(tx:&Connection,producer:&str,m:&NormalizedMessage,projection:FitP
                     && old.sender_id.as_deref()==Some(sender));
                 if same_sender{old.sender_name.clone_from(&m.sender_name);}
             }
-            if &old==m {Ok(MessageFit::Identical)} else {Ok(MessageFit::WouldRevise)}
+            let meta_changed = meta.is_some_and(|meta| {
+                stored_meta != (
+                    meta.msg_type.clone().unwrap_or_else(|| "text".to_string()),
+                    meta.media_url.clone(),
+                    meta.file_name.clone(),
+                    meta.raw_type.clone(),
+                    meta.preview.clone(),
+                    meta.extra.clone(),
+                )
+            });
+            if &old==m && !meta_changed {Ok(MessageFit::Identical)} else {Ok(MessageFit::WouldRevise)}
         }
     }
 }
@@ -1391,7 +1410,7 @@ pub(crate) fn frozen_wecom_message_fit(tx:&Connection,account:&str,message:&Norm
     if message.platform!="wecom"||message.account_id!=account {
         return Err(EventError::BadRequest("invalid frozen WeCom account"));
     }
-    message_fit(tx,crate::legacy_import::OFFLINE_PRODUCER,message,FitProjection::FrozenWecom)
+    message_fit(tx,crate::legacy_import::OFFLINE_PRODUCER,message,FitProjection::FrozenWecom,None)
 }
 
 fn write_repeated(
@@ -1402,14 +1421,14 @@ fn write_repeated(
 
 fn upsert(tx: &Connection, producer: &str, m: &NormalizedMessage, append_only: bool,
     projection:FitProjection, reuse:bool, meta: Option<&MessageMeta>) -> Result<Option<EventKind>> {
-    match message_fit(tx,producer,m,projection)? {
+    match message_fit(tx,producer,m,projection,meta)? {
         MessageFit::Identical=>Ok(None),
         MessageFit::Conflict=>Err(EventError::Conflict),
         MessageFit::WouldRevise if append_only=>Err(EventError::Conflict),
         MessageFit::WouldRevise=>{
             if let Some(meta) = meta {
                 write_repeated(tx, reuse,
-                    "UPDATE messages SET sender_id=?,sender_name=?,timestamp=?,text=?,type=?,media_url=?,file_name=?,raw_type=?,extra=?,preview=COALESCE(?,preview)
+                    "UPDATE messages SET sender_id=?,sender_name=?,timestamp=?,text=?,type=?,media_url=?,file_name=?,raw_type=?,extra=?,preview=?
                      WHERE platform=? AND account_id=? AND id=?",
                     params![
                         m.sender_id,
@@ -1678,6 +1697,74 @@ mod tests {
             idempotency_key: key.into(),
             messages,
         }
+    }
+
+    #[test]
+    fn metadata_only_revision_updates_type_extra_media_and_preview() {
+        let (_dir, store) = initialized();
+        let message = row("metadata-revision", 1, "same text");
+        let original = MessageMeta {
+            msg_type: Some("card".into()),
+            media_url: Some("https://example.invalid/old".into()),
+            file_name: Some("old.bin".into()),
+            raw_type: Some("49".into()),
+            preview: Some("old preview".into()),
+            extra: Some(r#"{"card":{"title":"old"}}"#.into()),
+        };
+        let created = store
+            .ingest_with_meta(
+                "fixture",
+                request("metadata-create", vec![message.clone()]),
+                std::slice::from_ref(&original),
+            )
+            .unwrap();
+        assert_eq!(created.created, 1);
+
+        let revised_meta = MessageMeta {
+            msg_type: Some("link".into()),
+            media_url: Some("https://example.invalid/new".into()),
+            file_name: None,
+            raw_type: Some("49".into()),
+            preview: None,
+            extra: Some(r#"{"payment":{"kind":"wechat_transfer"}}"#.into()),
+        };
+        let revised = store
+            .ingest_with_meta(
+                "fixture",
+                request("metadata-revise", vec![message]),
+                std::slice::from_ref(&revised_meta),
+            )
+            .unwrap();
+        assert_eq!(revised.revised, 1);
+        assert_eq!(revised.unchanged, 0);
+
+        let db = store.read_connection().unwrap();
+        let stored = db
+            .query_row(
+                "SELECT type,text,media_url,file_name,raw_type,preview,extra
+                 FROM messages WHERE platform='wechat' AND account_id='fixture-account'
+                   AND id='metadata-revision'",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(stored.0, "link");
+        assert_eq!(stored.1, "same text");
+        assert_eq!(stored.2.as_deref(), Some("https://example.invalid/new"));
+        assert_eq!(stored.3, None);
+        assert_eq!(stored.4.as_deref(), Some("49"));
+        assert_eq!(stored.5, None);
+        assert_eq!(stored.6.as_deref(), Some(r#"{"payment":{"kind":"wechat_transfer"}}"#));
     }
 
     #[test]

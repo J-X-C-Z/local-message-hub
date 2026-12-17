@@ -103,6 +103,7 @@ const USAGE: &str = "Usage:
   local-message-hub-rs upgrade-mcp-incoming --directory <existing-native-directory>
   local-message-hub-rs upgrade-event-scopes --directory <existing-native-directory>
   local-message-hub-rs upgrade-metadata --directory <existing-native-directory>
+  local-message-hub-rs (reparse-wechat-transfers | reparse-wechat-payments) --live <native-directory> --wechat-config <wechat.json>
   local-message-hub-rs serve (--snapshot <index.sqlite3> | --live <native-directory> | --media-bundle <private-directory>) --grants <plugins.json> [--port <0..65535>]
   local-message-hub-rs desktop-supervise --snapshot <index.sqlite3> --grants <private-plugins.json> (Linux, macOS or Windows)
   local-message-hub-rs desktop-supervise --live <native-directory> --grants <private-plugins.json> (Linux, macOS or Windows; ordinary archive)
@@ -1428,6 +1429,40 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
                     "account": stats.account,
                     "sessions_checked": stats.sessions_checked,
                     "sessions_changed": stats.sessions_changed,
+                    "created": stats.created,
+                    "revised": stats.revised,
+                    "unchanged": stats.unchanged
+                })
+            );
+        }
+        Some("reparse-wechat-transfers" | "reparse-wechat-payments") => {
+            let (mut live_dir, mut wx_cfg) = (None, None);
+            while let Some(key) = args.next() {
+                let value = args.next().ok_or_else(|| invalid(USAGE))?;
+                match key.to_str() {
+                    Some("--live") if live_dir.is_none() => live_dir = Some(PathBuf::from(value)),
+                    Some("--wechat-config") if wx_cfg.is_none() => wx_cfg = Some(PathBuf::from(value)),
+                    _ => return Err(invalid(USAGE).into()),
+                }
+            }
+            let live_dir = live_dir.ok_or_else(|| invalid(USAGE))?;
+            let wx_cfg = wx_cfg.ok_or_else(|| invalid(USAGE))?;
+            let events = EventStore::open(&live_dir)?;
+            let cache_dir = live_dir.parent().unwrap_or(&live_dir).join(".lmh-wechat-cache");
+            let state_path = live_dir.parent().unwrap_or(&live_dir).join("wechat_sync_cursors.json");
+            let mut syncer = local_message_hub_rs::wechat_local_sync::WeChatLocalSyncer::new(
+                wx_cfg,
+                cache_dir,
+                state_path,
+            )
+            .map_err(io::Error::other)?;
+            let stats = syncer.reparse_transfers(&events).map_err(io::Error::other)?;
+            println!(
+                "{}",
+                json!({
+                    "account": stats.account,
+                    "matched_rows": stats.sessions_checked,
+                    "groups": stats.sessions_changed,
                     "created": stats.created,
                     "revised": stats.revised,
                     "unchanged": stats.unchanged

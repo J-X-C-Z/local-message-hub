@@ -6,7 +6,7 @@ use crate::events::{EventStore, IngestRequest, MessageMeta, NormalizedMessage};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -19,6 +19,11 @@ const WAL_FRAME_SZ: usize = 24 + PAGE_SZ;
 const MAX_BATCH_MESSAGES: usize = 100;
 const MAX_SESSIONS_PER_TICK: usize = 24;
 const PRODUCER_ID: &str = "local-wechat-live-v1";
+const PAYMENT_NOTICE_ALLOWLIST: [(&str, &str); 3] = [
+    ("gh_3dfda90e39d6", "微信支付"),
+    ("gh_e087bb5b95e6", "微信支付商家助手"),
+    ("notifymessage", "服务通知"),
+];
 
 #[derive(Debug, Deserialize)]
 struct WeChatConfigFile {
@@ -150,23 +155,15 @@ impl WeChatLocalSyncer {
             .ok_or_else(|| "missing key for session/session.db".to_string())?;
         let session_src = account_dir.join("session").join("session.db");
         let (session_db, _) = self.ensure_decrypted("session/session.db", &session_src, session_key)?;
-        let sessions = load_sessions(&session_db, 300)?;
+        let sessions = load_sessions(&session_db, 300, &PAYMENT_NOTICE_ALLOWLIST)?;
+        let sessions_checked = sessions.len();
 
-        let mut changed_sessions = Vec::new();
-        for s in &sessions {
-            let need = match self.state.session_last_time.get(&s.username) {
-                Some(&prev_ts) => s.last_timestamp > prev_ts,
-                None => true,
-            };
-            if need {
-                changed_sessions.push(s.clone());
-            }
-        }
-
-        if changed_sessions.is_empty() {
+        let work_sessions =
+            select_sync_sessions(&sessions, &self.state, MAX_SESSIONS_PER_TICK);
+        if work_sessions.is_empty() {
             return Ok(SyncStats {
                 account: cfg.account,
-                sessions_checked: sessions.len(),
+                sessions_checked,
                 sessions_changed: 0,
                 created: 0,
                 revised: 0,
@@ -174,38 +171,60 @@ impl WeChatLocalSyncer {
             });
         }
 
-        // 3. Collect available message shards
+        // 3. Collect regular and allowlisted payment-notice message shards
         let mut msg_shards: Vec<(String, PathBuf, Vec<u8>)> = Vec::new();
+        let mut biz_shards: Vec<(String, PathBuf, Vec<u8>)> = Vec::new();
         let msg_dir = account_dir.join("message");
         if msg_dir.exists() {
             if let Ok(entries) = fs::read_dir(&msg_dir) {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().to_string();
-                    if is_message_shard(&name) {
-                        let rel = format!("message/{name}");
+                    let lower = name.to_ascii_lowercase();
+                    let rel = format!("message/{lower}");
+                    if is_message_shard(&lower) {
                         if let Some(k) = keys.get(&rel) {
                             let (dec_path, _) = self.ensure_decrypted(&rel, &entry.path(), k)?;
-                            msg_shards.push((name, dec_path, k.clone()));
+                            msg_shards.push((lower, dec_path, k.clone()));
+                        }
+                    } else if is_biz_message_shard(&lower) {
+                        if let Some(k) = keys.get(&rel) {
+                            let (dec_path, _) = self.ensure_decrypted(&rel, &entry.path(), k)?;
+                            biz_shards.push((lower, dec_path, k.clone()));
                         }
                     }
                 }
             }
         }
         msg_shards.sort_by(|a, b| a.0.cmp(&b.0));
+        biz_shards.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut total_created = 0usize;
         let mut total_revised = 0usize;
         let mut total_unchanged = 0usize;
         let mut processed_sessions = 0usize;
 
-        for sess in changed_sessions.into_iter().take(MAX_SESSIONS_PER_TICK) {
+        for sess in work_sessions {
             processed_sessions += 1;
+            let allowlisted = is_payment_notice_allowlisted(&sess.username);
+            let title = payment_notice_title(&sess.username)
+                .map(str::to_string)
+                .or_else(|| self.contacts.get(&sess.username).cloned().filter(|v| !v.is_empty()))
+                .unwrap_or_else(|| sess.username.clone());
             let cursor = self.state.cursors.get(&sess.username).cloned();
+            let shards = shards_for_session(&msg_shards, &biz_shards, &sess.username);
+            let limit = if cursor.is_none() {
+                if allowlisted { None } else { Some(200) }
+            } else {
+                Some(500)
+            };
             let rows = read_messages_for_session(
-                &msg_shards,
+                shards,
                 &sess.username,
+                &cfg.account,
+                &title,
                 cursor.as_ref(),
-                if cursor.is_none() { 200 } else { 500 },
+                limit,
+                None,
             )?;
 
             if rows.is_empty() {
@@ -215,44 +234,17 @@ impl WeChatLocalSyncer {
                 continue;
             }
 
-            let title = self
-                .contacts
-                .get(&sess.username)
-                .cloned()
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| sess.username.clone());
-
             let mut newest_cursor = cursor.clone().unwrap_or_default();
             let mut normalized = Vec::with_capacity(rows.len());
             let mut metas = Vec::with_capacity(rows.len());
             for row in &rows {
-                let is_self = is_wechat_self(&row.sender_username, &cfg.account);
-                let sender_id = if row.sender_username.is_empty() {
-                    None
-                } else {
-                    Some(row.sender_username.clone())
-                };
-                let sender_name = sender_id.as_ref().map(|sid| {
-                    self.contacts
-                        .get(sid)
-                        .cloned()
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(|| sid.clone())
-                });
-                let conv_tag = &md5_hex(sess.username.as_bytes())[..12];
-                let msg_id = format!("wx:{}:{}:{}", conv_tag, row.shard, row.local_id);
-                normalized.push(NormalizedMessage {
-                    platform: "wechat".to_string(),
-                    account_id: cfg.account.clone(),
-                    conversation_id: sess.username.clone(),
-                    message_id: msg_id,
-                    title: Some(title.clone()),
-                    sender_id,
-                    sender_name,
-                    timestamp: row.create_time,
-                    is_self,
-                    text: Some(row.text.clone()),
-                });
+                normalized.push(normalize_row(
+                    row,
+                    &cfg.account,
+                    &sess.username,
+                    &title,
+                    &self.contacts,
+                ));
                 metas.push(row.meta.clone());
                 newest_cursor = SyncCursor {
                     sort_seq: row.sort_seq,
@@ -297,11 +289,204 @@ impl WeChatLocalSyncer {
 
         Ok(SyncStats {
             account: cfg.account,
-            sessions_checked: sessions.len(),
+            sessions_checked,
             sessions_changed: processed_sessions,
             created: total_created,
             revised: total_revised,
             unchanged: total_unchanged,
+        })
+    }
+
+    /// Re-decode already-stored transfers and allowlisted payment notices from read-only source rows.
+    /// This never inserts a new row, advances a source cursor, or touches other conversations.
+    pub fn reparse_transfers(&mut self, store: &EventStore) -> Result<SyncStats, String> {
+        let cfg_raw = fs::read_to_string(&self.config_path)
+            .map_err(|e| format!("read wechat config {}: {e}", self.config_path.display()))?;
+        let cfg: WeChatConfigFile =
+            serde_json::from_str(&cfg_raw).map_err(|e| format!("parse wechat config: {e}"))?;
+        let keys = normalize_keys(&cfg.database_keys)?;
+        let account_dir = Path::new(&cfg.data_dir).join(&cfg.account).join("db_storage");
+
+        let candidates: Vec<(String, String, String)> = {
+            let db = store
+                .read_connection()
+                .map_err(|e| format!("open live archive: {e}"))?;
+            let mut stmt = db
+                .prepare(
+                    "SELECT m.conversation_id, m.id, COALESCE(o.title, m.conversation_id)
+                     FROM messages m
+                     LEFT JOIN native_owners o
+                       ON o.platform=m.platform AND o.account_id=m.account_id AND o.message_id=m.id
+                     WHERE m.platform='wechat' AND m.account_id=?
+                       AND (m.text LIKE '%[卡片: 微信转账]%'
+                            OR m.text LIKE '%[微信转账 ·%'
+                            OR m.extra LIKE '%\"wechat_transfer\"%'
+                            OR m.conversation_id IN
+                               ('gh_3dfda90e39d6','gh_e087bb5b95e6','notifymessage'))",
+                )
+                .map_err(|e| format!("prepare transfer backfill: {e}"))?;
+            let rows = stmt
+                .query_map([&cfg.account], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| format!("query transfer backfill: {e}"))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| format!("read transfer backfill: {e}"))?
+        };
+        if candidates.is_empty() {
+            return Ok(SyncStats {
+                account: cfg.account,
+                sessions_checked: 0,
+                sessions_changed: 0,
+                created: 0,
+                revised: 0,
+                unchanged: 0,
+            });
+        }
+
+        if let Some(contact_key) = keys.get("contact/contact.db") {
+            let contact_src = account_dir.join("contact").join("contact.db");
+            if contact_src.exists() {
+                let (contact_db, _) =
+                    self.ensure_decrypted("contact/contact.db", &contact_src, contact_key)?;
+                if let Ok(map) = load_contacts(&contact_db) {
+                    self.contacts = map;
+                    self.contacts_loaded = true;
+                }
+            }
+        }
+
+        let mut msg_shards: Vec<(String, PathBuf, Vec<u8>)> = Vec::new();
+        let mut biz_shards: Vec<(String, PathBuf, Vec<u8>)> = Vec::new();
+        let msg_dir = account_dir.join("message");
+        if let Ok(entries) = fs::read_dir(&msg_dir) {
+            for entry in entries.flatten() {
+                let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                let rel = format!("message/{lower}");
+                if is_message_shard(&lower) {
+                    if let Some(k) = keys.get(&rel) {
+                        let (dec_path, _) = self.ensure_decrypted(&rel, &entry.path(), k)?;
+                        msg_shards.push((lower, dec_path, k.clone()));
+                    }
+                } else if is_biz_message_shard(&lower) {
+                    if let Some(k) = keys.get(&rel) {
+                        let (dec_path, _) = self.ensure_decrypted(&rel, &entry.path(), k)?;
+                        biz_shards.push((lower, dec_path, k.clone()));
+                    }
+                }
+            }
+        }
+        msg_shards.sort_by(|a, b| a.0.cmp(&b.0));
+        biz_shards.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut groups: BTreeMap<(String, String, String), HashSet<i64>> = BTreeMap::new();
+        let mut candidate_ids = HashSet::new();
+        for (conversation_id, message_id, title) in candidates {
+            let mut parts = message_id.rsplitn(3, ':');
+            let (Some(local_id), Some(shard), Some(prefix)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let Ok(local_id) = local_id.parse::<i64>() else {
+                continue;
+            };
+            if !prefix.starts_with("wx:")
+                || !(is_message_shard(shard) || is_biz_message_shard(shard))
+            {
+                continue;
+            }
+            let shard = shard.to_string();
+            candidate_ids.insert(message_id);
+            groups
+                .entry((conversation_id, shard, title))
+                .or_default()
+                .insert(local_id);
+        }
+
+        let group_count = groups.len();
+        let mut normalized = Vec::new();
+        let mut metas = Vec::new();
+        for ((conversation_id, shard_name, title), ids) in groups {
+            let Some(shard) = msg_shards
+                .iter()
+                .find(|item| item.0 == shard_name)
+                .or_else(|| biz_shards.iter().find(|item| item.0 == shard_name))
+            else {
+                continue;
+            };
+            let rows = read_messages_for_session(
+                std::slice::from_ref(shard),
+                &conversation_id,
+                &cfg.account,
+                &title,
+                None,
+                None,
+                Some(&ids),
+            )?;
+            for row in rows {
+                let message = normalize_row(
+                    &row,
+                    &cfg.account,
+                    &conversation_id,
+                    &title,
+                    &self.contacts,
+                );
+                let extra = row.meta.extra.as_deref().unwrap_or_default();
+                let reparse_kind = extra.contains("\"kind\":\"wechat_transfer\"")
+                    || (is_payment_notice_allowlisted(&conversation_id)
+                        && extra.contains("\"payment\""));
+                if !candidate_ids.contains(&message.message_id) || !reparse_kind {
+                    continue;
+                }
+                normalized.push(message);
+                metas.push(row.meta.clone());
+            }
+        }
+
+        let mut revised = 0;
+        let mut unchanged = 0;
+        for (chunk, meta_chunk) in normalized.chunks(MAX_BATCH_MESSAGES).zip(metas.chunks(MAX_BATCH_MESSAGES)) {
+            let mut hash = Sha256::new();
+            for (message, meta) in chunk.iter().zip(meta_chunk.iter()) {
+                hash.update(serde_json::to_vec(message).map_err(|e| e.to_string())?);
+                for field in [
+                    meta.msg_type.as_deref(),
+                    meta.media_url.as_deref(),
+                    meta.file_name.as_deref(),
+                    meta.raw_type.as_deref(),
+                    meta.preview.as_deref(),
+                    meta.extra.as_deref(),
+                ] {
+                    hash.update(field.unwrap_or_default().as_bytes());
+                    hash.update([0]);
+                }
+            }
+            let request = IngestRequest {
+                idempotency_key: format!(
+                    "wx-reparse-payments-v1:{}",
+                    hex::encode(hash.finalize())
+                ),
+                messages: chunk.to_vec(),
+            };
+            let receipt = store
+                .ingest_with_meta(PRODUCER_ID, request, meta_chunk)
+                .map_err(|e| format!("transfer backfill ingest failed: {e}"))?;
+            revised += receipt.revised;
+            unchanged += receipt.unchanged;
+        }
+
+        Ok(SyncStats {
+            account: cfg.account,
+            sessions_checked: candidate_ids.len(),
+            sessions_changed: group_count,
+            created: 0,
+            revised,
+            unchanged,
         })
     }
 
@@ -493,6 +678,70 @@ fn is_message_shard(name: &str) -> bool {
     !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn is_biz_message_shard(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if !lower.starts_with("biz_message_") || !lower.ends_with(".db") {
+        return false;
+    }
+    let mid = &lower[12..lower.len() - 3];
+    !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_payment_notice_allowlisted(username: &str) -> bool {
+    PAYMENT_NOTICE_ALLOWLIST.iter().any(|(id, _)| *id == username)
+}
+
+fn payment_notice_title(username: &str) -> Option<&'static str> {
+    PAYMENT_NOTICE_ALLOWLIST
+        .iter()
+        .find_map(|(id, title)| (*id == username).then_some(*title))
+}
+
+fn is_forbidden_biz_session(username: &str) -> bool {
+    !is_payment_notice_allowlisted(username)
+        && (username.starts_with("gh_")
+            || username.eq_ignore_ascii_case("brandservicesessionholder"))
+}
+
+fn select_sync_sessions(
+    sessions: &[SessionRow],
+    state: &SyncState,
+    max_ordinary: usize,
+) -> Vec<SessionRow> {
+    let mut selected = Vec::new();
+    let mut changed_ordinary = Vec::new();
+    for session in sessions {
+        if is_payment_notice_allowlisted(&session.username) {
+            selected.push(session.clone());
+            continue;
+        }
+        if is_forbidden_biz_session(&session.username) {
+            continue;
+        }
+        let changed = state
+            .session_last_time
+            .get(&session.username)
+            .is_none_or(|previous| session.last_timestamp > *previous);
+        if changed {
+            changed_ordinary.push(session.clone());
+        }
+    }
+    selected.extend(changed_ordinary.into_iter().take(max_ordinary));
+    selected
+}
+
+fn shards_for_session<'a>(
+    regular: &'a [(String, PathBuf, Vec<u8>)],
+    biz: &'a [(String, PathBuf, Vec<u8>)],
+    username: &str,
+) -> &'a [(String, PathBuf, Vec<u8>)] {
+    if is_payment_notice_allowlisted(username) {
+        biz
+    } else {
+        regular
+    }
+}
+
 fn open_ro(path: &Path) -> Result<Connection, String> {
     Connection::open_with_flags(
         path,
@@ -507,7 +756,11 @@ struct SessionRow {
     last_timestamp: i64,
 }
 
-fn load_sessions(db_path: &Path, limit: usize) -> Result<Vec<SessionRow>, String> {
+fn load_sessions(
+    db_path: &Path,
+    limit: usize,
+    required_usernames: &[(&str, &str)],
+) -> Result<Vec<SessionRow>, String> {
     let conn = open_ro(db_path)?;
     let mut stmt = conn
         .prepare(
@@ -527,6 +780,28 @@ fn load_sessions(db_path: &Path, limit: usize) -> Result<Vec<SessionRow>, String
         if let Ok(item) = r {
             out.push(item);
         }
+    }
+    for (username, _) in required_usernames {
+        if out.iter().any(|item| item.username == *username) {
+            continue;
+        }
+        let row = conn
+            .query_row(
+                "SELECT username, last_timestamp FROM SessionTable WHERE username=? LIMIT 1",
+                [username],
+                |r| {
+                    Ok(SessionRow {
+                        username: r.get(0)?,
+                        last_timestamp: r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                    })
+                },
+            )
+            .ok()
+            .unwrap_or(SessionRow {
+                username: (*username).to_string(),
+                last_timestamp: 0,
+            });
+        out.push(row);
     }
     Ok(out)
 }
@@ -568,11 +843,48 @@ struct MsgRow {
     meta: MessageMeta,
 }
 
+fn normalize_row(
+    row: &MsgRow,
+    account: &str,
+    conversation_id: &str,
+    title: &str,
+    contacts: &HashMap<String, String>,
+) -> NormalizedMessage {
+    let sender_id = if row.sender_username.is_empty() {
+        None
+    } else {
+        Some(row.sender_username.clone())
+    };
+    let sender_name = sender_id.as_ref().map(|sid| {
+        contacts
+            .get(sid)
+            .cloned()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| sid.clone())
+    });
+    let conv_tag = &md5_hex(conversation_id.as_bytes())[..12];
+    NormalizedMessage {
+        platform: "wechat".to_string(),
+        account_id: account.to_string(),
+        conversation_id: conversation_id.to_string(),
+        message_id: format!("wx:{}:{}:{}", conv_tag, row.shard, row.local_id),
+        title: Some(title.to_string()),
+        sender_id,
+        sender_name,
+        timestamp: row.create_time,
+        is_self: is_wechat_self(&row.sender_username, account),
+        text: Some(row.text.clone()),
+    }
+}
+
 fn read_messages_for_session(
     shards: &[(String, PathBuf, Vec<u8>)],
     username: &str,
+    account: &str,
+    title: &str,
     cursor: Option<&SyncCursor>,
-    limit: usize,
+    limit: Option<usize>,
+    local_ids: Option<&HashSet<i64>>,
 ) -> Result<Vec<MsgRow>, String> {
     let table = format!("Msg_{}", md5_hex(username.as_bytes()));
     let mut all = Vec::new();
@@ -592,35 +904,96 @@ fn read_messages_for_session(
         if exists.is_none() {
             continue;
         }
-        let sender_map = load_name2id(&conn);
-
-        let (where_clause, params): (&str, Vec<rusqlite::types::Value>) = match cursor {
-            Some(c) => {
-                if shard_name < &c.shard {
-                    (" WHERE sort_seq > ?", vec![c.sort_seq.into()])
-                } else if shard_name == &c.shard {
-                    (
-                        " WHERE sort_seq > ? OR (sort_seq = ? AND local_id > ?)",
-                        vec![c.sort_seq.into(), c.sort_seq.into(), c.local_id.into()],
-                    )
-                } else {
-                    (" WHERE sort_seq >= ?", vec![c.sort_seq.into()])
+        let mut columns = HashSet::new();
+        if let Ok(mut pragma) = conn.prepare(&format!("PRAGMA table_info(\"{table}\")")) {
+            if let Ok(rows) = pragma.query_map([], |r| r.get::<_, String>(1)) {
+                for name in rows.flatten() {
+                    columns.insert(name.to_ascii_lowercase());
                 }
             }
-            None => ("", vec![]),
-        };
-
-        let sql = if cursor.is_none() {
-            format!(
-                "SELECT local_id, local_type, real_sender_id, create_time, message_content, server_id, sort_seq \
-                 FROM \"{table}\" ORDER BY sort_seq DESC, local_id DESC LIMIT {limit}"
-            )
+        }
+        if !columns.contains("local_id")
+            || !columns.contains("local_type")
+            || !columns.contains("create_time")
+            || (!columns.contains("message_content") && !columns.contains("compress_content"))
+        {
+            continue;
+        }
+        let sender_expr = if columns.contains("real_sender_id") {
+            "real_sender_id"
         } else {
-            format!(
-                "SELECT local_id, local_type, real_sender_id, create_time, message_content, server_id, sort_seq \
-                 FROM \"{table}\"{where_clause} ORDER BY sort_seq ASC, local_id ASC LIMIT {limit}"
-            )
+            "NULL"
         };
+        let content_expr = match (
+            columns.contains("message_content"),
+            columns.contains("compress_content"),
+        ) {
+            (true, true) => {
+                "CASE WHEN message_content IS NOT NULL AND length(message_content)>0 \
+                 THEN message_content ELSE compress_content END"
+            }
+            (true, false) => "message_content",
+            (false, true) => "compress_content",
+            (false, false) => continue,
+        };
+        let server_expr = if columns.contains("server_id") {
+            "server_id"
+        } else {
+            "NULL"
+        };
+        let order_col = if !shard_name.starts_with("biz_message_") && columns.contains("sort_seq") {
+            "sort_seq"
+        } else {
+            "create_time"
+        };
+        let sender_map = load_name2id(&conn);
+
+        let mut conditions = Vec::new();
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(ids) = local_ids {
+            if ids.is_empty() {
+                continue;
+            }
+            let placeholders = vec!["?"; ids.len()].join(",");
+            conditions.push(format!("local_id IN ({placeholders})"));
+            params.extend(ids.iter().copied().map(Into::into));
+        } else if let Some(c) = cursor {
+            let condition = {
+                if shard_name < &c.shard {
+                    params.push(c.sort_seq.into());
+                    format!("{order_col} > ?")
+                } else if shard_name == &c.shard {
+                    params.push(c.sort_seq.into());
+                    params.push(c.sort_seq.into());
+                    params.push(c.local_id.into());
+                    format!("({order_col} > ? OR ({order_col} = ? AND local_id > ?))")
+                } else {
+                    params.push(c.sort_seq.into());
+                    format!("{order_col} >= ?")
+                }
+            };
+            conditions.push(condition);
+        };
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conditions.join(" AND "))
+        };
+        let order_direction = if cursor.is_none() && local_ids.is_none() {
+            "DESC"
+        } else {
+            "ASC"
+        };
+        let limit_clause = limit
+            .map(|value| format!(" LIMIT {value}"))
+            .unwrap_or_default();
+
+        let sql = format!(
+            "SELECT local_id, local_type, {sender_expr}, create_time, {content_expr}, \
+                    {server_expr}, {order_col} AS sort_seq \
+             FROM \"{table}\"{where_clause} \
+             ORDER BY {order_col} {order_direction}, local_id {order_direction}{limit_clause}"
+        );
 
         let mut stmt = match conn.prepare(&sql) {
             Ok(s) => s,
@@ -644,7 +1017,18 @@ fn read_messages_for_session(
                 _ => Vec::new(),
             };
             let sender_username = sender_map.get(&real_sender_id).cloned().unwrap_or_default();
-            let (text, meta) = decode_wechat_message(&raw_bytes, local_type);
+            let is_self = (!sender_username.is_empty())
+                .then(|| is_wechat_self(&sender_username, account));
+            let (text, meta) = decode_wechat_message(
+                &raw_bytes,
+                local_type,
+                DecodeContext {
+                    account,
+                    conversation_id: username,
+                    title,
+                    is_self,
+                },
+            );
             Ok(MsgRow {
                 local_id,
                 sort_seq,
@@ -669,10 +1053,12 @@ fn read_messages_for_session(
             .then_with(|| a.shard.cmp(&b.shard))
             .then_with(|| a.local_id.cmp(&b.local_id))
     });
-    if cursor.is_none() && all.len() > limit {
-        all = all.split_off(all.len() - limit);
-    } else if all.len() > limit {
-        all.truncate(limit);
+    if let Some(limit) = limit {
+        if cursor.is_none() && local_ids.is_none() && all.len() > limit {
+            all = all.split_off(all.len() - limit);
+        } else if all.len() > limit {
+            all.truncate(limit);
+        }
     }
     Ok(all)
 }
@@ -743,29 +1129,108 @@ fn msg_type_label(local_type: i64) -> &'static str {
     }
 }
 
-fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = start + xml[start..].find(&close)?;
-    let raw = xml[start..end].trim();
-    let inner = raw
+#[derive(Clone, Copy)]
+struct DecodeContext<'a> {
+    account: &'a str,
+    conversation_id: &'a str,
+    title: &'a str,
+    is_self: Option<bool>,
+}
+
+fn find_open_tag(xml: &str, tag: &str) -> Option<(usize, usize)> {
+    let needle = format!("<{tag}");
+    let mut offset = 0;
+    while let Some(rel) = xml[offset..].find(&needle) {
+        let start = offset + rel;
+        let after = start + needle.len();
+        let boundary = xml[after..].chars().next()?;
+        if boundary == '>' || boundary == '/' || boundary.is_whitespace() {
+            let gt = after + xml[after..].find('>')?;
+            if gt > start && xml.as_bytes().get(gt - 1) != Some(&b'/') {
+                return Some((start, gt + 1));
+            }
+            offset = gt + 1;
+        } else {
+            offset = after;
+        }
+    }
+    None
+}
+
+fn unescape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp + 1..];
+        let Some(semi) = tail.find(';').filter(|index| *index <= 16) else {
+            out.push('&');
+            rest = tail;
+            continue;
+        };
+        let entity = &tail[..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some('\u{a0}'),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| {
+                    entity
+                        .strip_prefix('#')
+                        .and_then(|dec| dec.parse::<u32>().ok())
+                })
+                .and_then(char::from_u32),
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &tail[semi + 1..];
+        } else {
+            out.push('&');
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn clean_xml_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let inner = trimmed
         .strip_prefix("<![CDATA[")
         .and_then(|s| s.strip_suffix("]]>"))
-        .unwrap_or(raw)
+        .unwrap_or(trimmed)
         .trim();
-    if inner.is_empty() {
-        None
-    } else {
-        Some(
-            inner
-                .replace("&amp;", "&")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&quot;", "\"")
-                .replace("&apos;", "'"),
-        )
+    unescape_html(inner)
+}
+
+fn extract_xml_blocks(xml: &str, tag: &str) -> Vec<String> {
+    let close = format!("</{tag}>");
+    let mut blocks = Vec::new();
+    let mut rest = xml;
+    while let Some((_, content_start)) = find_open_tag(rest, tag) {
+        let Some(end) = rest[content_start..].find(&close) else {
+            break;
+        };
+        let absolute_end = content_start + end;
+        blocks.push(rest[content_start..absolute_end].to_string());
+        rest = &rest[absolute_end + close.len()..];
     }
+    blocks
+}
+
+fn extract_xml_block(xml: &str, tag: &str) -> Option<String> {
+    extract_xml_blocks(xml, tag).into_iter().next()
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let value = clean_xml_value(&extract_xml_block(xml, tag)?);
+    (!value.is_empty()).then_some(value)
 }
 
 fn extract_xml_attr(xml: &str, attr: &str) -> Option<String> {
@@ -776,8 +1241,162 @@ fn extract_xml_attr(xml: &str, attr: &str) -> Option<String> {
     if val.is_empty() {
         None
     } else {
-        Some(val.to_string())
+        Some(unescape_html(val))
     }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+            if let Some(value) = hex.and_then(|s| u8::from_str_radix(s, 16).ok()) {
+                out.push(value);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[index] == b'+' { b' ' } else { bytes[index] });
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn url_query_param(url: &str, key: &str) -> Option<String> {
+    let decoded_url = unescape_html(url);
+    let without_fragment = decoded_url.split('#').next().unwrap_or(&decoded_url);
+    let query = without_fragment.split_once('?').map(|(_, query)| query)?;
+    for pair in query.split('&') {
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case(key) {
+            let value = percent_decode(value);
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn parse_currency_amount(raw: &str) -> (Option<String>, Option<String>) {
+    let text = unescape_html(raw.trim());
+    let upper = text.to_ascii_uppercase();
+    let currency = if text.contains('￥')
+        || text.contains('¥')
+        || text.contains('元')
+        || text.contains("人民币")
+        || upper.contains("CNY")
+        || upper.contains("RMB")
+    {
+        Some("CNY".to_string())
+    } else {
+        None
+    };
+    let cleaned = text
+        .replace("人民币", "")
+        .replace("CNY", "")
+        .replace("cny", "")
+        .replace("RMB", "")
+        .replace("rmb", "")
+        .replace(['￥', '¥', '元', ','], "")
+        .replace(' ', "");
+    let mut numeric = String::new();
+    let mut dot = false;
+    let mut digits = false;
+    for ch in cleaned.chars() {
+        if ch.is_ascii_digit() {
+            numeric.push(ch);
+            digits = true;
+        } else if ch == '.' && !dot {
+            numeric.push(ch);
+            dot = true;
+        } else {
+            return (currency, None);
+        }
+    }
+    if !digits || numeric.starts_with('.') || numeric.ends_with('.') || numeric.matches('.').count() > 1 {
+        (currency, None)
+    } else {
+        (currency, Some(numeric))
+    }
+}
+
+fn parse_time_value(raw: Option<String>) -> Option<serde_json::Value> {
+    let raw = raw?;
+    Some(match raw.trim().parse::<i64>() {
+        Ok(value) => serde_json::json!(value),
+        Err(_) => serde_json::json!(raw),
+    })
+}
+
+fn xml_word_value(block: &str, wrapper: &str) -> Option<String> {
+    let raw = extract_xml_block(block, wrapper)?;
+    if raw.contains("<word") {
+        extract_xml_tag(&raw, "word")
+    } else {
+        let value = clean_xml_value(&raw);
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    }
+}
+
+fn parse_template_fields(detail: &str) -> Vec<(String, String)> {
+    let mut fields = Vec::new();
+    for top in extract_xml_blocks(detail, "topline") {
+        if let (Some(key), Some(value)) = (
+            xml_word_value(&top, "key"),
+            xml_word_value(&top, "value"),
+        ) {
+            fields.push((key, value));
+        }
+    }
+    for line in extract_xml_blocks(detail, "line") {
+        if let (Some(key), Some(value)) = (
+            xml_word_value(&line, "key"),
+            xml_word_value(&line, "value"),
+        ) {
+            fields.push((key, value));
+        }
+    }
+    fields
+}
+
+fn field_value<'a>(fields: &'a [(String, String)], names: &[&str]) -> Option<&'a str> {
+    for name in names {
+        if let Some((_, value)) = fields.iter().find(|(key, _)| key == name) {
+            if !value.trim().is_empty() {
+                return Some(value.trim());
+            }
+        }
+    }
+    fields.iter().find_map(|(key, value)| {
+        names
+            .iter()
+            .any(|name| key.contains(name))
+            .then_some(value.trim())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+fn derived_method(fields: &[(String, String)]) -> Option<String> {
+    fields.iter().find_map(|(key, _)| {
+        let rest = key.strip_prefix("通过").or_else(|| key.strip_prefix("使用"))?;
+        ["扣款", "支付", "自动续费"]
+            .iter()
+            .find_map(|suffix| rest.strip_suffix(suffix))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn identity_is_self(username: Option<&str>, account: &str) -> Option<bool> {
+    let username = username?.trim();
+    (!username.is_empty()).then(|| is_wechat_self(username, account))
 }
 
 const MAX_DECOMPRESSED_MESSAGE: u64 = 8 * 1024 * 1024;
@@ -837,8 +1456,390 @@ fn extract_utf8_text(raw: &[u8]) -> Option<String> {
     }
 }
 
-fn decode_wechat_message(raw: &[u8], local_type: i64) -> (String, MessageMeta) {
+fn transfer_status_label(paysubtype: Option<i64>) -> String {
+    match paysubtype {
+        Some(1) => "发起转账".to_string(),
+        Some(3) => "已收款".to_string(),
+        Some(4) => "已退还".to_string(),
+        Some(code) => format!("状态{code}"),
+        None => "未知状态".to_string(),
+    }
+}
+
+fn transfer_direction(
+    paysubtype: Option<i64>,
+    receiver_is_self: Option<bool>,
+    payer_is_self: Option<bool>,
+    sender_is_self: Option<bool>,
+) -> Option<(&'static str, &'static str)> {
+    match paysubtype {
+        Some(3) => {
+            let self_received = match (receiver_is_self, payer_is_self) {
+                (Some(true), _) => Some(true),
+                (_, Some(true)) => Some(false),
+                _ => sender_is_self,
+            }?;
+            Some(if self_received {
+                ("income", "self_received")
+            } else {
+                ("expense", "peer_received")
+            })
+        }
+        Some(1) => {
+            let self_initiated = match (payer_is_self, receiver_is_self) {
+                (Some(true), _) => Some(true),
+                (_, Some(true)) => Some(false),
+                _ => sender_is_self,
+            }?;
+            Some(if self_initiated {
+                ("expense", "self_initiated")
+            } else {
+                ("income", "peer_initiated")
+            })
+        }
+        Some(4) => {
+            let self_payer = payer_is_self == Some(true) && receiver_is_self != Some(true);
+            let self_receiver = receiver_is_self == Some(true) && payer_is_self != Some(true);
+            if self_payer {
+                Some(("income", "refund_received"))
+            } else if self_receiver {
+                Some(("expense", "refund_sent"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_transfer_card(xml: &str, ctx: DecodeContext<'_>) -> (String, serde_json::Value) {
+    let block = extract_xml_block(xml, "wcpayinfo").unwrap_or_else(|| xml.to_string());
+    let paysubtype = extract_xml_tag(&block, "paysubtype").and_then(|v| v.parse::<i64>().ok());
+    let status = match paysubtype {
+        Some(1) => "initiated".to_string(),
+        Some(3) => "received".to_string(),
+        Some(4) => "refunded".to_string(),
+        Some(code) => code.to_string(),
+        None => "unknown".to_string(),
+    };
+    let status_label = transfer_status_label(paysubtype);
+    let feedesc = extract_xml_tag(&block, "feedesc");
+    let memo = extract_xml_tag(&block, "pay_memo");
+    let transfer_id = extract_xml_tag(&block, "transferid");
+    let transaction_id = extract_xml_tag(&block, "transcationid")
+        .or_else(|| extract_xml_tag(&block, "transactionid"));
+    let receiver_username = extract_xml_tag(&block, "receiver_username");
+    let payer_username = extract_xml_tag(&block, "payer_username");
+    let (currency, amount) = feedesc
+        .as_deref()
+        .map(parse_currency_amount)
+        .unwrap_or((None, None));
+    let direction = transfer_direction(
+        paysubtype,
+        identity_is_self(receiver_username.as_deref(), ctx.account),
+        identity_is_self(payer_username.as_deref(), ctx.account),
+        ctx.is_self,
+    );
+
+    let mut payment = serde_json::Map::new();
+    payment.insert("kind".into(), serde_json::json!("wechat_transfer"));
+    payment.insert("status".into(), serde_json::json!(status));
+    payment.insert(
+        "paysubtype".into(),
+        paysubtype.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null),
+    );
+    if let Some(value) = &amount {
+        payment.insert("amount".into(), serde_json::json!(value));
+    }
+    if let Some(value) = &feedesc {
+        payment.insert("amount_text".into(), serde_json::json!(value));
+    }
+    if let Some(value) = &currency {
+        payment.insert("currency".into(), serde_json::json!(value));
+    }
+    if let Some(value) = &memo {
+        payment.insert("memo".into(), serde_json::json!(value));
+    }
+    if let Some(value) = &transfer_id {
+        payment.insert("transfer_id".into(), serde_json::json!(value));
+    }
+    if let Some(value) = &transaction_id {
+        payment.insert("transaction_id".into(), serde_json::json!(value));
+    }
+    if let Some(value) = parse_time_value(extract_xml_tag(&block, "begintransfertime")) {
+        payment.insert("begin_time".into(), value);
+    }
+    if let Some(value) = parse_time_value(extract_xml_tag(&block, "invalidtime")) {
+        payment.insert("invalid_time".into(), value);
+    }
+    if let Some(value) = &receiver_username {
+        payment.insert("receiver_username".into(), serde_json::json!(value));
+    }
+    if let Some(value) = &payer_username {
+        payment.insert("payer_username".into(), serde_json::json!(value));
+    }
+    if let Some((direction, detail)) = direction {
+        payment.insert("direction".into(), serde_json::json!(direction));
+        payment.insert("direction_detail".into(), serde_json::json!(detail));
+    }
+
+    let amount_display = feedesc
+        .as_deref()
+        .or(amount.as_deref())
+        .unwrap_or_default();
+    let mut text = if amount_display.is_empty() {
+        format!("[微信转账 · {status_label}]")
+    } else {
+        format!("[微信转账 · {status_label}] {amount_display}")
+    };
+    if let Some(memo) = memo.as_deref().filter(|value| !value.trim().is_empty()) {
+        text.push_str(&format!(" | 备注: {}", memo.trim()));
+    }
+    (text, serde_json::json!({ "payment": payment }))
+}
+
+fn contains_any(text: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| text.contains(needle))
+}
+
+fn classify_template_notice(
+    title: &str,
+    fields: &[(String, String)],
+    des: &str,
+) -> (&'static str, &'static str) {
+    let keys = fields
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let all_values = fields
+        .iter()
+        .map(|(_, value)| value.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let title_and_keys = format!("{title} {keys}");
+    let all_text = format!("{title_and_keys} {all_values} {des}");
+
+    let first_use_order = all_text.contains("先用后付订单")
+        && !contains_any(title, &["已扣费", "已支付", "已续费"])
+        && !fields.iter().any(|(key, value)| {
+            key.contains("状态") && contains_any(value, &["已扣费", "已支付", "已续费"])
+        });
+    if first_use_order {
+        return ("notice", "neutral");
+    }
+
+    if contains_any(
+        &title_and_keys,
+        &["二维码收款", "收款到账", "赞赏码", "商家收款", "经营收款", "收款成功"],
+    ) || fields
+        .iter()
+        .any(|(key, _)| key.contains("收款金额") || key.contains("入账金额"))
+    {
+        return ("receipt", "income");
+    }
+    if contains_any(
+        &all_text,
+        &["退款到账通知", "转账过期退还通知", "转账退款到账通知", "退款到账"],
+    ) {
+        return ("refund", "income");
+    }
+    if contains_any(
+        &all_text,
+        &["零钱提现已到账", "零钱提现发起", "零钱通转出"],
+    ) {
+        return ("withdrawal", "transfer_out");
+    }
+    if contains_any(&all_text, &["已支付", "已扣费", "已续费", "微信支付凭证"]) {
+        return ("expense", "expense");
+    }
+    ("notice", "neutral")
+}
+
+fn parse_template_notice(xml: &str, ctx: DecodeContext<'_>) -> (String, serde_json::Value) {
+    let header = extract_xml_block(xml, "template_header").unwrap_or_default();
+    let detail = extract_xml_block(xml, "template_detail").unwrap_or_default();
+    let header_title = extract_xml_tag(&header, "title");
+    let app_title = extract_xml_tag(xml, "title");
+    let des = extract_xml_tag(xml, "des");
+    let generic_header = header_title.as_deref().is_some_and(|value| {
+        matches!(value.trim(), "自定义模板" | "微信支付消息")
+    });
+    let title = if generic_header {
+        app_title.clone().or(header_title.clone())
+    } else {
+        header_title.clone().or(app_title.clone())
+    };
+    let publisher = extract_xml_tag(&header, "nickname")
+        .or_else(|| extract_xml_tag(xml, "nickname"))
+        .or_else(|| extract_xml_tag(xml, "appname"))
+        .or_else(|| extract_xml_tag(xml, "sourcedisplayname"));
+    let app_url = extract_xml_tag(xml, "url");
+    let receipt_url = extract_xml_tag(xml, "pay_recepit_detail_url");
+    let detail_url = receipt_url.clone().or_else(|| app_url.clone());
+    let transaction_id = extract_xml_tag(&header, "transaction_id")
+        .or_else(|| extract_xml_tag(xml, "transaction_id"))
+        .or_else(|| {
+            receipt_url
+                .as_deref()
+                .and_then(|url| url_query_param(url, "trans_id"))
+        })
+        .or_else(|| {
+            app_url
+                .as_deref()
+                .and_then(|url| url_query_param(url, "trans_id"))
+        });
+    let template_id = extract_xml_tag(xml, "template_id");
+    let pub_time =
+        parse_time_value(extract_xml_tag(&header, "pub_time").or_else(|| extract_xml_tag(xml, "pub_time")));
+
+    let mut fields = parse_template_fields(&detail);
+    if fields.is_empty() {
+        if let Some(des) = des.as_deref().filter(|value| !value.trim().is_empty()) {
+            fields.push(("说明".to_string(), des.trim().to_string()));
+        }
+    }
+    let title_for_class = format!(
+        "{} {}",
+        header_title.as_deref().unwrap_or_default(),
+        app_title.as_deref().unwrap_or_default()
+    );
+    let (event_type, direction) =
+        classify_template_notice(&title_for_class, &fields, des.as_deref().unwrap_or_default());
+    let kind = if event_type == "notice"
+        && (ctx.conversation_id == "notifymessage" || ctx.title == "服务通知")
+    {
+        "wechat_service_notice"
+    } else {
+        "wechat_pay_notice"
+    };
+
+    let mut amount_text = field_value(
+        &fields,
+        &[
+            "收款金额",
+            "入账金额",
+            "退款金额",
+            "退还金额",
+            "支付金额",
+            "付款金额",
+            "扣费金额",
+            "预计扣费金额",
+            "提现金额",
+            "转出金额",
+            "交易金额",
+            "金额",
+        ],
+    )
+    .map(str::to_string);
+    if amount_text.is_none() {
+        amount_text = fields
+            .first()
+            .filter(|(_, value)| parse_currency_amount(value).1.is_some())
+            .map(|(_, value)| value.clone());
+    }
+    let (mut currency, amount) = amount_text
+        .as_deref()
+        .map(parse_currency_amount)
+        .unwrap_or((None, None));
+    if currency.is_none() {
+        currency = field_value(&fields, &["币种", "货币"])
+            .and_then(|value| parse_currency_amount(value).0);
+    }
+    let counterparty = field_value(
+        &fields,
+        &["商户名称", "商户全称", "收款方", "付款方", "收款商户", "来源方", "对方账户", "对方"],
+    )
+    .map(str::to_string);
+    let method = field_value(
+        &fields,
+        &["支付方式", "扣款方式", "退款方式", "扣费方式", "入账方式", "提现方式", "收款方式"],
+    )
+    .map(str::to_string)
+    .or_else(|| derived_method(&fields));
+
+    let mut payment = serde_json::Map::new();
+    payment.insert("kind".into(), serde_json::json!(kind));
+    payment.insert("event_type".into(), serde_json::json!(event_type));
+    payment.insert("direction".into(), serde_json::json!(direction));
+    if let Some(value) = &title {
+        payment.insert("title".into(), serde_json::json!(value));
+    }
+    if let Some(value) = &publisher {
+        payment.insert("publisher".into(), serde_json::json!(value));
+    }
+    if let Some(value) = &amount {
+        payment.insert("amount".into(), serde_json::json!(value));
+    }
+    if let Some(value) = &amount_text {
+        payment.insert("amount_text".into(), serde_json::json!(value));
+    }
+    if let Some(value) = &currency {
+        payment.insert("currency".into(), serde_json::json!(value));
+    }
+    if let Some(value) = &transaction_id {
+        payment.insert("transaction_id".into(), serde_json::json!(value));
+    }
+    if let Some(value) = &counterparty {
+        payment.insert("counterparty".into(), serde_json::json!(value));
+    }
+    if let Some(value) = &method {
+        payment.insert("method".into(), serde_json::json!(value));
+    }
+    if let Some(value) = &detail_url {
+        payment.insert("detail_url".into(), serde_json::json!(value));
+    }
+    if let Some(value) = &template_id {
+        payment.insert("template_id".into(), serde_json::json!(value));
+    }
+    if let Some(value) = pub_time {
+        payment.insert("pub_time".into(), value);
+    }
+    let field_map: serde_json::Map<String, serde_json::Value> = fields
+        .iter()
+        .map(|(key, value)| (key.clone(), serde_json::json!(value)))
+        .collect();
+    payment.insert("fields".into(), serde_json::Value::Object(field_map));
+
+    let scope = if !ctx.title.trim().is_empty() {
+        ctx.title.trim()
+    } else if let Some(publisher) = publisher.as_deref() {
+        publisher
+    } else if kind == "wechat_service_notice" {
+        "服务通知"
+    } else {
+        "微信支付"
+    };
+    let heading = title.unwrap_or_else(|| match event_type {
+        "receipt" => "收款通知".to_string(),
+        "refund" => "退款到账通知".to_string(),
+        "withdrawal" => "零钱提现".to_string(),
+        "expense" => "微信支付".to_string(),
+        _ => "服务通知".to_string(),
+    });
+    let mut text = format!("[{scope} · {heading}]");
+    if !fields.is_empty() {
+        let body = fields
+            .iter()
+            .map(|(key, value)| format!("{key}: {value}"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        text.push(' ');
+        text.push_str(&body);
+    } else if let Some(des) = des.as_deref().filter(|value| !value.trim().is_empty()) {
+        text.push(' ');
+        text.push_str(des.trim());
+    }
+    (text, serde_json::json!({ "payment": payment }))
+}
+
+fn decode_wechat_message(
+    raw: &[u8],
+    local_type: i64,
+    ctx: DecodeContext<'_>,
+) -> (String, MessageMeta) {
     let low = (local_type as u64) & 0xffff_ffff;
+    let high = (local_type as u64) >> 32;
     let label = msg_type_label(local_type);
     let mut meta = MessageMeta {
         msg_type: Some(msg_type_name(local_type).to_string()),
@@ -876,6 +1877,30 @@ fn decode_wechat_message(raw: &[u8], local_type: i64) -> (String, MessageMeta) {
             meta.extra = Some(serde_json::Value::Object(extra).to_string());
         }
         return ("[图片]".to_string(), meta);
+    }
+
+    if low == 49 {
+        let app_type = extract_xml_tag(&text, "type").and_then(|v| v.parse::<i64>().ok());
+        let red_packet = high == 2001 || app_type == Some(2001);
+        let transfer = !red_packet && (high == 2000 || app_type == Some(2000));
+        if transfer {
+            meta.msg_type = Some("link".to_string());
+            let (display, extra) = parse_transfer_card(&text, ctx);
+            meta.extra = Some(extra.to_string());
+            return (display, meta);
+        }
+        let template_conversation = is_payment_notice_allowlisted(ctx.conversation_id)
+            || text.contains("<template_header>")
+            || text.contains("<template_detail>")
+            || text.contains("<mmreader>");
+        if (high == 5 || app_type == Some(5)) && template_conversation {
+            meta.msg_type = Some("link".to_string());
+            meta.media_url = extract_xml_tag(&text, "pay_recepit_detail_url")
+                .or_else(|| extract_xml_tag(&text, "url"));
+            let (display, extra) = parse_template_notice(&text, ctx);
+            meta.extra = Some(extra.to_string());
+            return (display, meta);
+        }
     }
 
     if low == 49 && text.contains("<appmsg") {
@@ -1308,6 +2333,19 @@ fn md5_hex(input: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    fn decode_fixture(raw: &[u8], local_type: i64) -> (String, MessageMeta) {
+        decode_wechat_message(
+            raw,
+            local_type,
+            DecodeContext {
+                account: "wxid_self",
+                conversation_id: "wxid_peer",
+                title: "",
+                is_self: Some(false),
+            },
+        )
+    }
+
     #[test]
     fn md5_matches_rfc1321() {
         assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
@@ -1342,42 +2380,618 @@ mod tests {
 
     #[test]
     fn wechat_decode_recovers_short_text_binary_prefix_and_xml_cards() {
-        let (short_txt, _) = decode_wechat_message(b"\xffok", 1);
+        let (short_txt, _) = decode_fixture(b"\xffok", 1);
         assert_eq!(short_txt, "ok");
 
         let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all("收到！".as_bytes()).unwrap();
         let compressed = enc.finish().unwrap();
-        let (z_txt, _) = decode_wechat_message(&compressed, 1);
+        let (z_txt, _) = decode_fixture(&compressed, 1);
         assert_eq!(z_txt, "收到！");
 
         let zstd = zstd::stream::encode_all("收到 zstd！".as_bytes(), 0).unwrap();
         assert_eq!(maybe_decompress(&zstd).as_deref(), Some("收到 zstd！".as_bytes()));
-        let (zs_txt, _) = decode_wechat_message(&zstd, 1);
+        let (zs_txt, _) = decode_fixture(&zstd, 1);
         assert_eq!(zs_txt, "收到 zstd！");
 
         let img_xml = br#"<msg><img md5="deadbeef" length="12345" cdnbigimgurl="https://example.com/a.jpg"/></msg>"#;
-        let (img_txt, img_meta) = decode_wechat_message(img_xml, 3);
+        let (img_txt, img_meta) = decode_fixture(img_xml, 3);
         assert_eq!(img_txt, "[图片]");
         assert_eq!(img_meta.msg_type.as_deref(), Some("image"));
         assert_eq!(img_meta.media_url.as_deref(), Some("https://example.com/a.jpg"));
         assert!(img_meta.extra.as_deref().unwrap().contains("deadbeef"));
 
         let file_xml = br#"<msg><appmsg><type>6</type><title>homework.pdf</title><totallen>2048</totallen><fileext>pdf</fileext></appmsg></msg>"#;
-        let (file_txt, file_meta) = decode_wechat_message(file_xml, 49);
+        let (file_txt, file_meta) = decode_fixture(file_xml, 49);
         assert_eq!(file_txt, "[文件: homework.pdf]");
         assert_eq!(file_meta.msg_type.as_deref(), Some("file"));
         assert_eq!(file_meta.file_name.as_deref(), Some("homework.pdf"));
 
         let quote_xml = r#"<msg><appmsg><type>57</type><title>好的收到</title><refermsg><displayname>Alice</displayname><content>明天交作业</content></refermsg></appmsg></msg>"#.as_bytes();
-        let (q_txt, q_meta) = decode_wechat_message(quote_xml, 49);
+        let (q_txt, q_meta) = decode_fixture(quote_xml, 49);
         assert!(q_txt.contains("好的收到") && q_txt.contains("Alice") && q_txt.contains("明天交作业"));
         assert_eq!(q_meta.msg_type.as_deref(), Some("text"));
 
         let link_xml = r#"<msg><appmsg><type>5</type><title>课程通知</title><des>本周五调课</des><url>https://example.com/notice</url></appmsg></msg>"#.as_bytes();
-        let (l_txt, l_meta) = decode_wechat_message(link_xml, 49);
+        let (l_txt, l_meta) = decode_fixture(link_xml, 49);
         assert!(l_txt.contains("课程通知") && l_txt.contains("本周五调课"));
         assert_eq!(l_meta.msg_type.as_deref(), Some("link"));
         assert_eq!(l_meta.media_url.as_deref(), Some("https://example.com/notice"));
+    }
+
+    fn decode_with_context(
+        xml: &str,
+        local_type: i64,
+        account: &str,
+        conversation_id: &str,
+        title: &str,
+        is_self: Option<bool>,
+    ) -> (String, MessageMeta) {
+        decode_wechat_message(
+            xml.as_bytes(),
+            local_type,
+            DecodeContext {
+                account,
+                conversation_id,
+                title,
+                is_self,
+            },
+        )
+    }
+
+    fn payment_from_meta(meta: &MessageMeta) -> serde_json::Value {
+        let extra: serde_json::Value =
+            serde_json::from_str(meta.extra.as_deref().expect("metadata extra")).unwrap();
+        extra.get("payment").cloned().expect("payment object")
+    }
+
+    #[test]
+    fn wechat_transfer_parses_statuses_direction_ids_amounts_and_legacy_xml() {
+        let subtype3 = r#"<msg><appmsg><type>2000</type><wcpayinfo>
+            <paysubtype>{SUB3}</paysubtype>
+            <feedesc><![CDATA[￥64.00]]></feedesc>
+            <pay_memo>午餐 &amp; 饮料</pay_memo>
+            <transcationid><![CDATA[TX-SYN-0001]]></transcationid>
+            <transferid>TR-SYN-0001</transferid>
+            <begintransfertime>1797000000</begintransfertime>
+            <invalidtime>1797086400</invalidtime>
+            <receiver_username>wxid_self</receiver_username>
+            <payer_username>wxid_peer</payer_username>
+        </wcpayinfo></appmsg></msg>"#.to_string();
+        let xml = subtype3.replace("{SUB3}", "3");
+        // The local_type high word is independent from a possibly missing appmsg type.
+        let local_received = (2000i64 << 32) | 49;
+        let (text, meta) = decode_with_context(
+            &xml,
+            local_received,
+            "wxid_self",
+            "wxid_peer",
+            "示例好友",
+            Some(true),
+        );
+        assert_eq!(text, "[微信转账 · 已收款] ￥64.00 | 备注: 午餐 & 饮料");
+        assert_eq!(meta.msg_type.as_deref(), Some("link"));
+        let payment = payment_from_meta(&meta);
+        assert_eq!(payment["kind"], "wechat_transfer");
+        assert_eq!(payment["status"], "received");
+        assert_eq!(payment["paysubtype"], 3);
+        assert_eq!(payment["amount"], "64.00");
+        assert_eq!(payment["amount_text"], "￥64.00");
+        assert_eq!(payment["currency"], "CNY");
+        assert_eq!(payment["memo"], "午餐 & 饮料");
+        assert_eq!(payment["transaction_id"], "TX-SYN-0001");
+        assert_eq!(payment["transfer_id"], "TR-SYN-0001");
+        assert_eq!(payment["begin_time"], 1797000000i64);
+        assert_eq!(payment["invalid_time"], 1797086400i64);
+        assert_eq!(payment["receiver_username"], "wxid_self");
+        assert_eq!(payment["payer_username"], "wxid_peer");
+        assert_eq!(payment["direction"], "income");
+        assert_eq!(payment["direction_detail"], "self_received");
+
+        let initiated = r#"<msg><appmsg><type>2000</type><title>微信转账</title><wcpayinfo>
+            <paysubtype>1</paysubtype><feedesc>￥18.50</feedesc>
+            <transactionid>TX-SYN-0002</transactionid>
+            <payer_username>wxid_self</payer_username><receiver_username>wxid_peer</receiver_username>
+        </wcpayinfo></appmsg></msg>"#;
+        let (text, meta) = decode_with_context(
+            initiated,
+            49,
+            "wxid_self",
+            "wxid_peer",
+            "示例好友",
+            Some(true),
+        );
+        assert_eq!(text, "[微信转账 · 发起转账] ￥18.50");
+        let payment = payment_from_meta(&meta);
+        assert_eq!(payment["status"], "initiated");
+        assert_eq!(payment["amount"], "18.50");
+        assert_eq!(payment["transaction_id"], "TX-SYN-0002");
+        assert_eq!(payment["direction"], "expense");
+        assert_eq!(payment["direction_detail"], "self_initiated");
+
+        let refunded = r#"<msg><appmsg><type>2000</type><wcpayinfo>
+            <paysubtype>4</paysubtype><feedesc>￥2.50</feedesc>
+            <payer_username>wxid_self</payer_username><receiver_username>wxid_peer</receiver_username>
+        </wcpayinfo></appmsg></msg>"#;
+        let (text, meta) = decode_with_context(
+            refunded,
+            (2000i64 << 32) | 49,
+            "wxid_self",
+            "wxid_peer",
+            "示例好友",
+            None,
+        );
+        assert_eq!(text, "[微信转账 · 已退还] ￥2.50");
+        let payment = payment_from_meta(&meta);
+        assert_eq!(payment["status"], "refunded");
+        assert_eq!(payment["direction"], "income");
+        assert_eq!(payment["direction_detail"], "refund_received");
+
+        let unknown = r#"<msg><appmsg><type>2000</type><wcpayinfo>
+            <paysubtype>7</paysubtype><feedesc>面议</feedesc>
+        </wcpayinfo></appmsg></msg>"#;
+        let (text, meta) = decode_with_context(
+            unknown,
+            49,
+            "wxid_self",
+            "wxid_peer",
+            "示例好友",
+            None,
+        );
+        assert_eq!(text, "[微信转账 · 状态7] 面议");
+        let payment = payment_from_meta(&meta);
+        assert_eq!(payment["status"], "7");
+        assert_eq!(payment["paysubtype"], 7);
+        assert!(payment.get("amount").is_none());
+        assert!(payment.get("direction").is_none());
+    }
+
+    #[test]
+    fn wechat_red_packet_remains_a_card_and_is_not_a_transfer() {
+        let packet = r#"<msg><appmsg><type>2001</type><title>微信红包</title>
+            <wcpayinfo><paysubtype>3</paysubtype><feedesc>￥9.99</feedesc></wcpayinfo>
+            </appmsg></msg>"#;
+        let (text, meta) = decode_with_context(
+            packet,
+            (2001i64 << 32) | 49,
+            "wxid_self",
+            "wxid_peer",
+            "示例好友",
+            Some(false),
+        );
+        assert_eq!(text, "[卡片: 微信红包]");
+        assert_eq!(meta.msg_type.as_deref(), Some("link"));
+        assert!(!meta.extra.as_deref().unwrap_or_default().contains("wechat_transfer"));
+        assert!(meta.extra.as_deref().unwrap_or_default().contains("\"card\""));
+    }
+
+    #[test]
+    fn wechat_template_notices_cover_receipt_refund_withdrawal_expense_and_services() {
+        let receipt = r#"<msg><appmsg><mmreader><type>5</type><title>备用标题</title>
+            <template_id>tpl_receipt</template_id>
+            <pay_recepit_detail_url><![CDATA[https://pay.example/receipt?foo=1&amp;trans_id=TX%2DURL%2D1]]></pay_recepit_detail_url>
+            <template_header><title>二维码收款到账通知</title>
+              <publisher><nickname>微信支付</nickname></publisher>
+              <pub_time>1797111111</pub_time>
+            </template_header>
+            <template_detail><line_content>
+              <topline><key><word>收款金额</word></key><value><word>￥64.00</word></value></topline>
+              <lines>
+                <line><key><word>付款方</word></key><value><word>示例用户</word></value></line>
+                <line><key><word>收款方式</word></key><value><word>零钱</word></value></line>
+              </lines>
+            </line_content></template_detail></mmreader></appmsg></msg>"#;
+        let local_template = (5i64 << 32) | 49;
+        let (text, meta) = decode_with_context(
+            receipt,
+            local_template,
+            "wxid_self",
+            "gh_3dfda90e39d6",
+            "微信支付",
+            Some(false),
+        );
+        assert!(text.starts_with("[微信支付 · 二维码收款到账通知]"));
+        assert!(text.contains("收款金额: ￥64.00"));
+        let payment = payment_from_meta(&meta);
+        assert_eq!(payment["kind"], "wechat_pay_notice");
+        assert_eq!(payment["event_type"], "receipt");
+        assert_eq!(payment["direction"], "income");
+        assert_eq!(payment["amount"], "64.00");
+        assert_eq!(payment["currency"], "CNY");
+        assert_eq!(payment["counterparty"], "示例用户");
+        assert_eq!(payment["method"], "零钱");
+        assert_eq!(payment["transaction_id"], "TX-URL-1");
+        assert_eq!(payment["template_id"], "tpl_receipt");
+        assert_eq!(payment["pub_time"], 1797111111i64);
+        assert_eq!(payment["fields"]["付款方"], "示例用户");
+
+        let custom_receipt = r#"<msg><appmsg><title>二维码收款到账通知</title><mmreader><type>5</type>
+            <template_header><title>自定义模板</title></template_header>
+            <template_detail><line_content><topline>
+              <key><word>入账金额</word></key><value><word>￥1.00</word></value>
+            </topline></line_content></template_detail>
+            </mmreader></appmsg></msg>"#;
+        let (text, meta) = decode_with_context(
+            custom_receipt,
+            local_template,
+            "wxid_self",
+            "gh_3dfda90e39d6",
+            "微信支付",
+            Some(false),
+        );
+        assert!(text.starts_with("[微信支付 · 二维码收款到账通知]"));
+        let payment = payment_from_meta(&meta);
+        assert_eq!(payment["title"], "二维码收款到账通知");
+        assert_eq!(payment["event_type"], "receipt");
+        assert_eq!(payment["direction"], "income");
+
+        let refund = r#"<msg><appmsg><mmreader><type>5</type>
+            <url>https://pay.example/refund?trans_id=TX-SYN-REFUND</url>
+            <template_header><title>退款到账通知</title>
+              <publisher><nickname>微信支付</nickname></publisher>
+            </template_header>
+            <template_detail><line_content><topline>
+              <key><word>退款金额</word></key><value><word>¥215.99</word></value>
+            </topline><lines>
+              <line><key><word>商户名称</word></key><value><word>示例商户</word></value></line>
+              <line><key><word>退款方式</word></key><value><word>原路退回</word></value></line>
+            </lines></line_content></template_detail></mmreader></appmsg></msg>"#;
+        let (text, meta) = decode_with_context(
+            refund,
+            local_template,
+            "wxid_self",
+            "gh_3dfda90e39d6",
+            "微信支付",
+            Some(false),
+        );
+        assert!(text.starts_with("[微信支付 · 退款到账通知]"));
+        let payment = payment_from_meta(&meta);
+        assert_eq!(payment["event_type"], "refund");
+        assert_eq!(payment["direction"], "income");
+        assert_eq!(payment["amount"], "215.99");
+        assert_eq!(payment["transaction_id"], "TX-SYN-REFUND");
+        assert_eq!(payment["counterparty"], "示例商户");
+        assert_eq!(payment["method"], "原路退回");
+
+        let expired = r#"<msg><appmsg><type>5</type><template_header><title>转账过期退还通知</title></template_header>
+            <template_detail><line_content><topline><key><word>退款金额</word></key><value><word>￥2.50</word></value></topline></line_content></template_detail>
+            </appmsg></msg>"#;
+        let (_, meta) = decode_with_context(
+            expired,
+            local_template,
+            "wxid_self",
+            "gh_3dfda90e39d6",
+            "微信支付",
+            Some(false),
+        );
+        let payment = payment_from_meta(&meta);
+        assert_eq!(payment["event_type"], "refund");
+        assert_eq!(payment["direction"], "income");
+
+        let expense = r#"<msg><appmsg><title>已扣费¥13.20</title><mmreader><type>5</type>
+            <template_header><title>自定义模板</title>
+            <publisher><nickname>微信支付</nickname></publisher></template_header>
+            <template_detail><line_content><topline><key><word>通过零钱扣款</word></key><value><word>￥13.20</word></value></topline>
+            <lines><line><key><word><![CDATA[]]></word><color><![CDATA[#888888]]></color></key><value><word>应忽略</word></value></line>
+            <line><key><word>扣费服务</word></key><value><word>示例服务</word></value></line>
+            <line><key><word>扣费内容</word></key><value><word>月度会员</word></value></line></lines>
+            </line_content></template_detail></mmreader></appmsg></msg>"#;
+        let (text, meta) = decode_with_context(
+            expense,
+            local_template,
+            "wxid_self",
+            "gh_3dfda90e39d6",
+            "微信支付",
+            Some(false),
+        );
+        assert!(text.starts_with("[微信支付 · 已扣费¥13.20]"));
+        let payment = payment_from_meta(&meta);
+        assert_eq!(payment["title"], "已扣费¥13.20");
+        assert_eq!(payment["event_type"], "expense");
+        assert_eq!(payment["direction"], "expense");
+        assert_eq!(payment["amount"], "13.20");
+        assert_eq!(payment["currency"], "CNY");
+        assert_eq!(payment["method"], "零钱");
+        assert_eq!(payment["fields"]["通过零钱扣款"], "￥13.20");
+        assert!(!payment["fields"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|key| key.contains("<word")));
+        assert_eq!(payment["fields"]["扣费服务"], "示例服务");
+
+        let paid = r#"<msg><appmsg><type>5</type><template_header><title>微信支付凭证</title></template_header>
+            <template_detail><line_content><topline><key><word>交易状态</word></key><value><word>已支付</word></value></topline>
+            <lines><line><key><word>支付金额</word></key><value><word>￥8.00</word></value></line>
+            <line><key><word>商户名称</word></key><value><word>示例商户</word></value></line></lines>
+            </line_content></template_detail></appmsg></msg>"#;
+        let (_, meta) = decode_with_context(
+            paid,
+            local_template,
+            "wxid_self",
+            "gh_3dfda90e39d6",
+            "微信支付",
+            Some(false),
+        );
+        let payment = payment_from_meta(&meta);
+        assert_eq!(payment["event_type"], "expense");
+        assert_eq!(payment["direction"], "expense");
+        assert_eq!(payment["amount"], "8.00");
+        assert_eq!(payment["counterparty"], "示例商户");
+
+        let merchant = r#"<msg><appmsg><type>5</type><template_header><title>入驻申请进展通知</title>
+            <publisher><nickname>微信支付商家助手</nickname></publisher></template_header>
+            <template_detail><line_content><topline><key><word>申请状态</word></key><value><word>审核中</word></value></topline>
+            </line_content></template_detail></appmsg></msg>"#;
+        let (text, meta) = decode_with_context(
+            merchant,
+            local_template,
+            "wxid_self",
+            "gh_e087bb5b95e6",
+            "微信支付商家助手",
+            Some(false),
+        );
+        assert!(text.starts_with("[微信支付商家助手 · 入驻申请进展通知]"));
+        let payment = payment_from_meta(&meta);
+        assert_eq!(payment["kind"], "wechat_pay_notice");
+        assert_eq!(payment["event_type"], "notice");
+        assert_eq!(payment["direction"], "neutral");
+
+        let service = r#"<msg><appmsg><type>5</type><template_header><title>设备状态通知</title>
+            <publisher><nickname>服务通知</nickname></publisher></template_header>
+            <template_detail><line_content><topline><key><word>设备状态</word></key><value><word>离线</word></value></topline>
+            </line_content></template_detail></appmsg></msg>"#;
+        let (text, meta) = decode_with_context(
+            service,
+            local_template,
+            "wxid_self",
+            "notifymessage",
+            "服务通知",
+            Some(false),
+        );
+        assert!(text.starts_with("[服务通知 · 设备状态通知]"));
+        let payment = payment_from_meta(&meta);
+        assert_eq!(payment["kind"], "wechat_service_notice");
+        assert_eq!(payment["event_type"], "notice");
+        assert_eq!(payment["direction"], "neutral");
+
+        let first_use = r#"<msg><appmsg><type>5</type><template_header><title>微信支付凭证</title></template_header>
+            <template_detail><line_content><topline><key><word>订单类型</word></key><value><word>先用后付订单</word></value></topline>
+            <lines><line><key><word>扣费方式</word></key><value><word>零钱</word></value></line></lines>
+            </line_content></template_detail></appmsg></msg>"#;
+        let (_, meta) = decode_with_context(
+            first_use,
+            local_template,
+            "wxid_self",
+            "gh_3dfda90e39d6",
+            "微信支付",
+            Some(false),
+        );
+        let payment = payment_from_meta(&meta);
+        assert_eq!(payment["event_type"], "notice");
+        assert_eq!(payment["direction"], "neutral");
+
+        let old = r#"<msg><appmsg><type>5</type><title>旧版支付通知</title><des>仅含标题和说明</des></appmsg></msg>"#;
+        let (text, meta) = decode_with_context(
+            old,
+            local_template,
+            "wxid_self",
+            "notifymessage",
+            "服务通知",
+            Some(false),
+        );
+        assert!(text.contains("旧版支付通知"));
+        assert!(text.contains("仅含标题和说明"));
+        assert_eq!(payment_from_meta(&meta)["kind"], "wechat_service_notice");
+    }
+
+    #[test]
+    fn biz_session_allowlist_survives_limit_and_only_allowlisted_scan_biz_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE SessionTable(username TEXT, is_hidden INTEGER, last_timestamp INTEGER, sort_timestamp INTEGER);",
+        )
+        .unwrap();
+        for index in 0..305 {
+            conn.execute(
+                "INSERT INTO SessionTable VALUES(?,0,?,?)",
+                (format!("ordinary_{index}"), index as i64, index as i64),
+            )
+            .unwrap();
+        }
+        for (index, (username, _)) in PAYMENT_NOTICE_ALLOWLIST.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO SessionTable VALUES(?,1,?,?)",
+                (username, index as i64, index as i64),
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let sessions = load_sessions(&path, 2, &PAYMENT_NOTICE_ALLOWLIST).unwrap();
+        for (username, _) in PAYMENT_NOTICE_ALLOWLIST {
+            assert!(sessions.iter().any(|row| row.username == username));
+        }
+        assert!(!sessions.iter().any(|row| row.username == "gh_aaaaaaaaaaaa"));
+        assert!(is_biz_message_shard("biz_message_0.db"));
+        assert!(!is_biz_message_shard("biz_message_x.db"));
+        assert!(is_forbidden_biz_session("gh_aaaaaaaaaaaa"));
+        assert!(is_forbidden_biz_session("brandservicesessionholder"));
+        assert!(!is_forbidden_biz_session("gh_3dfda90e39d6"));
+        assert!(!is_forbidden_biz_session("notifymessage"));
+        let candidates = vec![
+            SessionRow { username: "gh_aaaaaaaaaaaa".into(), last_timestamp: 20 },
+            SessionRow { username: "brandservicesessionholder".into(), last_timestamp: 21 },
+            SessionRow { username: "gh_3dfda90e39d6".into(), last_timestamp: 22 },
+            SessionRow { username: "gh_e087bb5b95e6".into(), last_timestamp: 23 },
+            SessionRow { username: "notifymessage".into(), last_timestamp: 24 },
+        ];
+        let selected = select_sync_sessions(&candidates, &SyncState::default(), 1);
+        assert!(selected.iter().any(|row| row.username == "gh_3dfda90e39d6"));
+        assert!(selected.iter().any(|row| row.username == "gh_e087bb5b95e6"));
+        assert!(selected.iter().any(|row| row.username == "notifymessage"));
+        assert!(!selected.iter().any(|row| row.username == "gh_aaaaaaaaaaaa"));
+        assert!(!selected.iter().any(|row| row.username == "brandservicesessionholder"));
+
+        let regular = vec![("message_0.db".to_string(), PathBuf::new(), vec![])];
+        let biz = vec![("biz_message_0.db".to_string(), PathBuf::new(), vec![])];
+        assert_eq!(
+            shards_for_session(&regular, &biz, "gh_3dfda90e39d6")[0].0,
+            "biz_message_0.db"
+        );
+        assert_eq!(
+            shards_for_session(&regular, &biz, "notifymessage")[0].0,
+            "biz_message_0.db"
+        );
+        assert_eq!(
+            shards_for_session(&regular, &biz, "gh_aaaaaaaaaaaa")[0].0,
+            "message_0.db"
+        );
+    }
+
+    #[test]
+    fn message_reader_falls_back_to_compress_content_and_old_tables_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let username = "wxid_peer";
+        let table = format!("Msg_{}", md5_hex(username.as_bytes()));
+        let xml = r#"<msg><appmsg><type>2000</type><wcpayinfo><paysubtype>3</paysubtype><feedesc>￥12.30</feedesc></wcpayinfo></appmsg></msg>"#;
+        let with_compress = dir.path().join("message_0.db");
+        {
+            let conn = Connection::open(&with_compress).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE \"{table}\"(
+                    local_id INTEGER, local_type INTEGER, real_sender_id INTEGER,
+                    create_time INTEGER, message_content BLOB, compress_content BLOB,
+                    server_id TEXT, sort_seq INTEGER
+                );
+                CREATE TABLE Name2Id(user_name TEXT);"
+            ))
+            .unwrap();
+            conn.execute("INSERT INTO Name2Id(rowid,user_name) VALUES(1,'wxid_peer')", [])
+                .unwrap();
+            for (id, content) in [(1i64, Option::<&[u8]>::None), (2, Some(b"".as_slice()))] {
+                conn.execute(
+                    &format!("INSERT INTO \"{table}\" VALUES(?,?,?,?,?,?,?,?)"),
+                    rusqlite::params![id, 49i64, 1i64, 1797000000 + id, content, xml.as_bytes(), format!("s{id}"), id],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                &format!("INSERT INTO \"{table}\" VALUES(3,49,1,1797000003,?,?,'s3',3)"),
+                rusqlite::params![xml.as_bytes(), xml.as_bytes()],
+            )
+            .unwrap();
+        }
+        let shards = vec![("message_0.db".to_string(), with_compress, vec![])];
+        let rows = read_messages_for_session(
+            &shards,
+            username,
+            "wxid_self",
+            "示例好友",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row.text.starts_with("[微信转账 · 已收款]")));
+        assert!(rows.iter().all(|row| payment_from_meta(&row.meta)["amount"] == "12.30"));
+
+        let old_table = dir.path().join("message_1.db");
+        {
+            let conn = Connection::open(&old_table).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE \"{table}\"(
+                    local_id INTEGER, local_type INTEGER, create_time INTEGER,
+                    message_content TEXT, server_id TEXT
+                );"
+            ))
+            .unwrap();
+            conn.execute(
+                &format!("INSERT INTO \"{table}\" VALUES(7,49,1797000007,?,'s7')"),
+                rusqlite::params![xml],
+            )
+            .unwrap();
+        }
+        let old_shards = vec![("message_1.db".to_string(), old_table, vec![])];
+        let old_rows = read_messages_for_session(
+            &old_shards,
+            username,
+            "wxid_self",
+            "示例好友",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(old_rows.len(), 1);
+        assert!(old_rows[0].text.contains("已收款"));
+    }
+
+    #[test]
+    fn direct_biz_table_without_sort_seq_cursor_and_message_id_keep_shard_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let username = "gh_3dfda90e39d6";
+        let table = format!("Msg_{}", md5_hex(username.as_bytes()));
+        let path = dir.path().join("biz_message_0.db");
+        let xml = r#"<msg><appmsg><type>5</type><template_header><title>设备状态通知</title></template_header></appmsg></msg>"#;
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE \"{table}\"(
+                    local_id INTEGER, local_type INTEGER, real_sender_id INTEGER,
+                    create_time INTEGER, message_content BLOB, compress_content BLOB
+                );"
+            ))
+            .unwrap();
+            for id in 11..=14 {
+                conn.execute(
+                    &format!("INSERT INTO \"{table}\" VALUES(?,?,?,?,?,?)"),
+                    rusqlite::params![id, (5i64 << 32) | 49, 0i64, 1797000000 + id, Option::<&[u8]>::None, xml.as_bytes()],
+                )
+                .unwrap();
+            }
+        }
+        let shards = vec![("biz_message_0.db".to_string(), path, vec![])];
+        let first = read_messages_for_session(
+            &shards,
+            username,
+            "wxid_self",
+            "微信支付",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(first.len(), 4);
+        assert!(first.iter().all(|row| row.text.starts_with("[微信支付 · 设备状态通知]")));
+        let row = &first[1];
+        let message = normalize_row(
+            row,
+            "wxid_self",
+            username,
+            "微信支付",
+            &HashMap::new(),
+        );
+        assert!(message.message_id.starts_with("wx:"));
+        assert!(message.message_id.contains(":biz_message_0.db:"));
+        let cursor = SyncCursor {
+            sort_seq: row.sort_seq,
+            shard: row.shard.clone(),
+            local_id: row.local_id,
+        };
+        let next = read_messages_for_session(
+            &shards,
+            username,
+            "wxid_self",
+            "微信支付",
+            Some(&cursor),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(next.len(), 2);
+        assert!(next.iter().all(|row| row.local_id > cursor.local_id));
     }
 }

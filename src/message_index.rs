@@ -429,7 +429,7 @@ fn build_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::{IngestRequest, NormalizedMessage};
+    use crate::events::{IngestRequest, MessageMeta, NormalizedMessage};
     use crate::store::{Query, RankedSearch, Store};
 
     #[test]
@@ -581,5 +581,108 @@ mod tests {
             .unwrap();
         assert_eq!(hybrid["mode"], "hybrid");
         assert_eq!(hybrid["items"][0]["id"], "semantic");
+    }
+
+    #[test]
+    fn revised_transfer_text_and_extra_requeue_and_replace_fts_and_vector() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = EventStore::init(dir.path()).unwrap();
+        prepare(&events).unwrap();
+        let message = NormalizedMessage {
+            platform: "wechat".into(),
+            account_id: "owner".into(),
+            conversation_id: "peer".into(),
+            message_id: "transfer-1".into(),
+            title: Some("peer".into()),
+            sender_id: None,
+            sender_name: None,
+            timestamp: 1,
+            is_self: false,
+            text: Some("old rough transfer".into()),
+        };
+        let old_meta = MessageMeta {
+            msg_type: Some("link".into()),
+            raw_type: Some("49".into()),
+            extra: Some(r#"{"card":{"title":"old"}}"#.into()),
+            ..Default::default()
+        };
+        events
+            .ingest_with_meta(
+                "fixture",
+                IngestRequest {
+                    idempotency_key: "transfer-old".into(),
+                    messages: vec![message.clone()],
+                },
+                &[old_meta],
+            )
+            .unwrap();
+        let scope = Scope {
+            platform: Some("wechat"),
+            account_id: Some("owner"),
+        };
+        let embeddings =
+            Embeddings::Ready(Model::parse(b"2 2\ntransfer 1 0\nrefund 0 1\n").unwrap());
+        assert_eq!(build(&events, &embeddings, scope, 10, true).unwrap()["pending"], 0);
+
+        let mut revised = message;
+        revised.text = Some("refund notice".into());
+        let new_meta = MessageMeta {
+            msg_type: Some("link".into()),
+            raw_type: Some("49".into()),
+            extra: Some(r#"{"payment":{"kind":"wechat_transfer","status":"refunded"}}"#.into()),
+            ..Default::default()
+        };
+        let receipt = events
+            .ingest_with_meta(
+                "fixture",
+                IngestRequest {
+                    idempotency_key: "transfer-revised".into(),
+                    messages: vec![revised],
+                },
+                &[new_meta],
+            )
+            .unwrap();
+        assert_eq!((receipt.created, receipt.revised), (0, 1));
+
+        let db = events.read_connection().unwrap();
+        let (model_id, hash, vector): (Option<String>, Option<Vec<u8>>, Option<Vec<u8>>) = db
+            .query_row(
+                "SELECT model_id,content_hash,vector FROM native_message_embeddings
+                 WHERE platform='wechat' AND account_id='owner' AND message_id='transfer-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(model_id, None);
+        assert_eq!(hash, None);
+        assert_eq!(vector, None);
+        let old_fts: i64 = db
+            .query_row(
+                "SELECT count(*) FROM native_message_fts WHERE native_message_fts MATCH 'transfer'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_fts, 0);
+        drop(db);
+
+        assert_eq!(build(&events, &embeddings, scope, 10, true).unwrap()["pending"], 0);
+        let db = events.read_connection().unwrap();
+        let new_fts: i64 = db
+            .query_row(
+                "SELECT count(*) FROM native_message_fts WHERE native_message_fts MATCH 'refund'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_fts, 1);
+        let extra: String = db
+            .query_row(
+                "SELECT extra FROM messages WHERE platform='wechat' AND account_id='owner' AND id='transfer-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(extra.contains("refunded"));
     }
 }
