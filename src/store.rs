@@ -1370,8 +1370,10 @@ fn vector_candidates(
     db: &Connection, filters: &Conditions, model: &Model, query: &[u8], deadline: Instant,
 ) -> rusqlite::Result<Vec<i64>> {
     // shortcut: exact cosine scans scoped vectors under the search deadline, use a vector index if large archives hit it routinely.
-    let sql = format!("SELECT m.rowid,m.timestamp,e.vector FROM native_message_embeddings e
-        JOIN messages m ON {EMBEDDING_MESSAGE} WHERE e.model_id=? AND length(e.vector)=? {}",
+    // Drive from messages so date/conversation filters stay index-bounded on large archives.
+    let sql = format!("SELECT m.rowid,m.timestamp,e.vector FROM messages m
+        CROSS JOIN native_message_embeddings e ON {EMBEDDING_MESSAGE}
+        WHERE e.model_id=? AND length(e.vector)=? {}",
         filters.and_sql());
     let id = Sql::Text(model.id().to_owned());
     let dimensions = Sql::Integer(model.dimensions() as i64);
