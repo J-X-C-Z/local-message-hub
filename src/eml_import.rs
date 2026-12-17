@@ -241,9 +241,11 @@ fn live_headers(block: &[u8]) -> Option<Vec<(String, String)>> {
         let line = line.strip_suffix('\r').unwrap_or(line);
         if line.starts_with([' ', '\t']) {
             let last = headers.last_mut()?;
-            last.1.push(' ');
-            last.1.push_str(line.trim());
-            if last.1.len() > MAX_HEADER_VALUE { return None; }
+            let folded = line.trim();
+            if last.1.len() + 1 + folded.len() <= MAX_HEADER_VALUE {
+                last.1.push(' ');
+                last.1.push_str(folded);
+            }
             continue;
         }
         if headers.len() >= MAX_HEADER_LINES { return None; }
@@ -1036,5 +1038,17 @@ mod tests {
             "x".repeat(MAX_LIVE_BODY + 1)
         );
         assert!(matches!(decode_live(too_large.as_bytes(), "owner@example.invalid"), Err(ImportError::Truncated)));
+
+        let mut folded = String::from(
+            "From: friend@example.invalid\r\nTo: owner@example.invalid\r\n\
+             Message-ID: <folded@example.invalid>\r\nList-Unsubscribe: <https://example.invalid/u>\r\n",
+        );
+        for _ in 0..100 {
+            folded.push_str(" ");
+            folded.push_str(&"a".repeat(60));
+            folded.push_str("\r\n");
+        }
+        folded.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\nbody");
+        assert_eq!(decode_live(folded.as_bytes(), "owner@example.invalid").unwrap().text.as_deref(), Some("body"));
     }
 }

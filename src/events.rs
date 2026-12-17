@@ -316,7 +316,7 @@ fn connect(path: &Path, read_write: bool) -> Result<Connection> {
         path,
         mode | OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    sql.busy_timeout(Duration::from_millis(500))?;
+    sql.busy_timeout(Duration::from_millis(5000))?;
     sql.pragma_update(None, "trusted_schema", false)?;
     sql.pragma_update(None, "foreign_keys", true)?;
     sql.set_limit(

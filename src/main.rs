@@ -1255,6 +1255,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
             while let Some(key) = args.next() {
                 match key.to_str() {
                     Some("--sample-nonempty-text") => options.sample_nonempty_text = true,
+                    Some("--preserve-existing") => options.preserve_existing = true,
                     _ => {
                         let value = args.next().ok_or_else(|| invalid(USAGE))?;
                         match key.to_str() {

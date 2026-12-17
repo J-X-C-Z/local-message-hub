@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fmt,
     fs,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -167,7 +167,7 @@ struct DpapiCredentialPayload {
 pub(crate) struct Account {
     pub(crate) email: String,
     pub(crate) host: String,
-    pub(crate) endpoint: SocketAddr,
+    pub(crate) endpoint: Endpoint,
     pub(crate) ca_der: PathBuf,
     pub(crate) ca_sha256: String,
     pub(crate) leaf_sha256: String,
@@ -175,12 +175,88 @@ pub(crate) struct Account {
     password: Zeroizing<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Endpoint {
+    Static(SocketAddr),
+    Dynamic { host: String, port: u16 },
+}
+
+impl Endpoint {
+    fn parse(value: &str, configured_host: &str) -> Result<Self> {
+        if value.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Dynamic { host: configured_host.to_owned(), port: 993 });
+        }
+        if let Ok(address) = value.parse::<SocketAddr>() {
+            if address.port() == 0
+                || address.ip().is_unspecified()
+                || address.ip().is_multicast()
+            {
+                return Err(Error::Config);
+            }
+            return Ok(Self::Static(address));
+        }
+        let (host, port) = value.rsplit_once(':').ok_or(Error::Config)?;
+        if !host.eq_ignore_ascii_case(configured_host)
+            || host.len() > 253
+            || !host.contains('.')
+        {
+            return Err(Error::Config);
+        }
+        let port = port.parse::<u16>().map_err(|_| Error::Config)?;
+        if port == 0 {
+            return Err(Error::Config);
+        }
+        Ok(Self::Dynamic { host: host.to_owned(), port })
+    }
+
+    fn bind_label(&self) -> String {
+        match self {
+            Self::Static(address) => address.to_string(),
+            Self::Dynamic { host, port } => format!("{host}:{port}"),
+        }
+    }
+
+    fn is_clash_fake_ip(address: &SocketAddr) -> bool {
+        matches!(address.ip(), IpAddr::V4(ip) if ip.octets()[0] == 198 && ip.octets()[1] == 18)
+    }
+
+    fn resolve(&self, configured_host: &str) -> Result<Vec<SocketAddr>> {
+        match self {
+            Self::Static(address) if !Self::is_clash_fake_ip(address) => Ok(vec![*address]),
+            Self::Static(address) => Self::resolve_host(configured_host, address.port()),
+            Self::Dynamic { host, port } => Self::resolve_host(host, *port),
+        }
+    }
+
+    fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        let mut addresses = Vec::new();
+        for address in (host, port).to_socket_addrs().map_err(|_| Error::Config)? {
+            if address.port() == 0
+                || address.ip().is_unspecified()
+                || address.ip().is_multicast()
+            {
+                continue;
+            }
+            if !addresses.contains(&address) {
+                addresses.push(address);
+            }
+            if addresses.len() >= 16 {
+                break;
+            }
+        }
+        if addresses.is_empty() {
+            return Err(Error::Config);
+        }
+        Ok(addresses)
+    }
+}
+
 impl fmt::Debug for Account {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Account")
             .field("email", &self.email)
             .field("host", &self.host)
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &self.endpoint.bind_label())
             .field("leaf_sha256", &self.leaf_sha256)
             .field("mailbox", &self.mailbox)
             .field("password", &"[redacted]")
@@ -250,10 +326,7 @@ fn parse_config_bytes(bytes: &[u8]) -> Result<Vec<Account>> {
         {
             return Err(Error::Config);
         }
-        let endpoint = item.endpoint.parse::<SocketAddr>().map_err(|_| Error::Config)?;
-        if endpoint.port() == 0 || endpoint.ip().is_unspecified() || endpoint.ip().is_multicast() {
-            return Err(Error::Config);
-        }
+        let endpoint = Endpoint::parse(&item.endpoint, &item.host)?;
         let ca = read_bounded(&item.ca_der, 16 * 1024)?;
         let password = match (item.password, item.password_dpapi_file) {
             (Some(password), None) => {
@@ -407,7 +480,7 @@ pub(crate) fn source_key(account: &Account) -> String {
     let binding = serde_json::to_vec(&(
         "hub-email-live-source-v1",
         &account.host,
-        account.endpoint.to_string(),
+        account.endpoint.bind_label(),
         &account.ca_sha256,
         &account.leaf_sha256,
         &account.mailbox,
@@ -439,6 +512,32 @@ pub(crate) trait MailboxTransport {
 
 pub(crate) struct ImapTransport;
 
+fn open_imap_session(account: &Account) -> std::result::Result<MailboxSession, FetchError> {
+    let addresses = account.endpoint.resolve(&account.host).map_err(|_| FetchError::Config)?;
+    let mut last = FetchError::Transport;
+    for endpoint in addresses {
+        let settings = Settings {
+            hostname: &account.host,
+            endpoint,
+            ca_der: &account.ca_der,
+            leaf_sha256: &account.leaf_sha256,
+            mailbox: &account.mailbox,
+            uidvalidity: 0,
+            uid: 0,
+        };
+        match MailboxSession::open(&settings, &account.email, &account.password) {
+            Ok(session) => return Ok(session),
+            Err(error @ (ImapError::Authentication | ImapError::AccountScope
+                | ImapError::Credentials | ImapError::Config)) =>
+            {
+                return Err(FetchError::from_imap(error));
+            }
+            Err(error) => last = FetchError::from_imap(error),
+        }
+    }
+    Err(last)
+}
+
 struct ImapMailbox {
     session: Option<MailboxSession>,
     account: Account,
@@ -448,19 +547,7 @@ struct ImapMailbox {
 impl ImapMailbox {
     fn session(&mut self) -> std::result::Result<&mut MailboxSession, FetchError> {
         if self.session.is_none() {
-            let settings = Settings {
-                hostname: &self.account.host,
-                endpoint: self.account.endpoint,
-                ca_der: &self.account.ca_der,
-                leaf_sha256: &self.account.leaf_sha256,
-                mailbox: &self.account.mailbox,
-                uidvalidity: 0,
-                uid: 0,
-            };
-            self.session = Some(
-                MailboxSession::open(&settings, &self.account.email, &self.account.password)
-                    .map_err(FetchError::from_imap)?,
-            );
+            self.session = Some(open_imap_session(&self.account)?);
         }
         Ok(self.session.as_mut().expect("session was just initialized"))
     }
@@ -481,17 +568,7 @@ impl MailboxSessionT for ImapMailbox {
             let _ = existing.logout();
         }
         let account = self.account.clone();
-        let settings = Settings {
-            hostname: &account.host,
-            endpoint: account.endpoint,
-            ca_der: &account.ca_der,
-            leaf_sha256: &account.leaf_sha256,
-            mailbox: &account.mailbox,
-            uidvalidity: 0,
-            uid: 0,
-        };
-        let mut summary = MailboxSession::open(&settings, &account.email, &account.password)
-            .map_err(FetchError::from_imap)?;
+        let mut summary = open_imap_session(&account)?;
         let result = summary.fetch_prefix(uid, 128 * 1024).map_err(FetchError::from_imap);
         let _ = summary.raw_logout();
         result
@@ -511,17 +588,7 @@ impl MailboxSessionT for ImapMailbox {
 
 impl MailboxTransport for ImapTransport {
     fn open(&self, account: &Account) -> std::result::Result<Box<dyn MailboxSessionT>, FetchError> {
-        let settings = Settings {
-            hostname: &account.host,
-            endpoint: account.endpoint,
-            ca_der: &account.ca_der,
-            leaf_sha256: &account.leaf_sha256,
-            mailbox: &account.mailbox,
-            uidvalidity: 0,
-            uid: 0,
-        };
-        let session = MailboxSession::open(&settings, &account.email, &account.password)
-            .map_err(FetchError::from_imap)?;
+        let session = open_imap_session(account)?;
         let uidvalidity = session.uidvalidity();
         Ok(Box::new(ImapMailbox { session: Some(session), account: account.clone(), uidvalidity }))
     }
@@ -694,6 +761,32 @@ fn stored_cursor(store: &EventStore, key: &str) -> Result<Option<(u32, u32)>> {
     ).optional().map_err(|_| Error::Archive)
 }
 
+fn adopt_previous_cursor(store: &EventStore, account: &Account, key: &str)
+    -> Result<Option<(u32, u32)>>
+{
+    let db = store.write_connection().map_err(|_| Error::Archive)?;
+    let tx = db.unchecked_transaction().map_err(|_| Error::Archive)?;
+    let existing: Option<(String, u32, u32)> = tx.query_row(
+        "SELECT p.source_key,p.uidvalidity,p.last_committed_uid
+         FROM native_email_sync_progress_v1 p
+         JOIN native_email_sync_status_v1 s ON s.source_key=p.source_key
+         WHERE p.account_id=? AND s.host=? AND s.mailbox=?
+         ORDER BY COALESCE(s.last_sync_at,0) DESC, p.updated_at DESC LIMIT 1",
+        (&account.email, &account.host, &account.mailbox),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional().map_err(|_| Error::Archive)?;
+    let Some((_old_key, epoch, uid)) = existing else { return Ok(None); };
+    tx.execute(
+        "INSERT INTO native_email_sync_progress_v1
+         (source_key,account_id,uidvalidity,last_committed_uid,updated_at)
+         VALUES(?,?,?,?,CAST(strftime('%s','now') AS INTEGER))
+         ON CONFLICT(source_key) DO NOTHING",
+        (key, &account.email, epoch, uid),
+    ).map_err(|_| Error::Archive)?;
+    tx.commit().map_err(|_| Error::Archive)?;
+    Ok(Some((epoch, uid)))
+}
+
 pub(crate) fn sync_once_with(
     store: &EventStore,
     accounts: &[Account],
@@ -707,7 +800,10 @@ pub(crate) fn sync_once_with(
     let mut all = Vec::with_capacity(accounts.len());
     for account in accounts {
         let key = source_key(account);
-        let stored = stored_cursor(store, &key)?;
+        let stored = match stored_cursor(store, &key)? {
+            Some(value) => Some(value),
+            None => adopt_previous_cursor(store, account, &key)?,
+        };
         let stored_epoch = stored.map(|(epoch, _)| epoch).unwrap_or(0);
         let stored_uid = stored.map(|(_, uid)| uid).unwrap_or(0);
         let mut session = match transport.open(account) {
@@ -1167,7 +1263,7 @@ mod tests {
         Account {
             email: "owner@example.test".into(),
             host: "imap.example.test".into(),
-            endpoint: "127.0.0.1:993".parse().unwrap(),
+            endpoint: Endpoint::Static("127.0.0.1:993".parse().unwrap()),
             ca_der: PathBuf::from("ca.der"),
             ca_sha256: "11".repeat(32),
             leaf_sha256: "22".repeat(32),
@@ -1480,5 +1576,44 @@ Content-Type: text/plain; charset=utf-8\r\n\r\n".to_vec();
         let rerun = sync_once_with(&store, &accounts, &transport(&shared), 1001, 60, 10).unwrap();
         assert_eq!(rerun.accounts[0].created, 0);
         assert_eq!(shared.lock().unwrap().fetched.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn endpoint_supports_auto_host_and_clash_fake_ip_resolution_only() {
+        assert_eq!(
+            Endpoint::parse("auto", "imap.example.test").unwrap(),
+            Endpoint::Dynamic { host: "imap.example.test".into(), port: 993 },
+        );
+        assert_eq!(
+            Endpoint::parse("imap.example.test:993", "imap.example.test").unwrap(),
+            Endpoint::Dynamic { host: "imap.example.test".into(), port: 993 },
+        );
+        assert!(Endpoint::parse("evil.example.test:993", "imap.example.test").is_err());
+        assert!(Endpoint::parse("auto:0", "imap.example.test").is_err());
+        let fake: SocketAddr = "198.18.2.223:993".parse().unwrap();
+        assert!(Endpoint::is_clash_fake_ip(&fake));
+        assert!(!Endpoint::is_clash_fake_ip(&"127.0.0.1:993".parse().unwrap()));
+        assert!(!Endpoint::is_clash_fake_ip(&"198.19.2.223:993".parse().unwrap()));
+    }
+
+    #[test]
+    fn dynamic_endpoint_adopts_existing_cursor_without_refetching() {
+        let (shared, _dir, store) = fixture(77, &[5, 6]);
+        let old_account = account();
+        sync_once_with(&store, &[old_account.clone()], &transport(&shared), 1000, 60, 10).unwrap();
+        let new_account = Account {
+            endpoint: Endpoint::Dynamic { host: "imap.example.test".into(), port: 993 },
+            ..account()
+        };
+        assert_ne!(source_key(&old_account), source_key(&new_account));
+        let report = sync_once_with(&store, &[new_account.clone()], &transport(&shared), 1001, 60, 10).unwrap();
+        assert_eq!(report.accounts[0].searched, 0);
+        assert_eq!(report.accounts[0].created, 0);
+        assert_eq!(report.accounts[0].last_committed_uid, 6);
+        assert_eq!(stored_cursor(&store, &source_key(&new_account)).unwrap(), Some((77, 6)));
+        assert_eq!(shared.lock().unwrap().fetched.lock().unwrap().len(), 2);
+        let count: i64 = store.read_connection().unwrap()
+            .query_row("SELECT count(*) FROM messages WHERE platform='email'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
     }
 }

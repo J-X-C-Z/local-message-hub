@@ -155,6 +155,9 @@ pub struct Options {
     pub batch_size: usize,
     #[serde(default)]
     pub max_batches: Option<usize>,
+    /// Keep existing target rows when a same-primary-key source row differs.
+    #[serde(default)]
+    pub preserve_existing: bool,
 }
 
 impl Options {
@@ -342,6 +345,8 @@ pub struct StageReport {
     pub rows_processed: i64,
     pub created: i64,
     pub unchanged: i64,
+    #[serde(default)]
+    pub preserved: i64,
     pub conflicts: i64,
     pub batches: i64,
     pub details: BTreeMap<String, i64>,
@@ -1003,7 +1008,7 @@ fn migrate_simple_stage(source: &Connection, store: &EventStore, preview: &Previ
     let mut after = cursor_pk_values(&start_cursor);
     let mut report = StageReport {
         stage: spec.stage.into(), table: spec.source.into(), rows_processed: 0,
-        created: 0, unchanged: 0, conflicts: 0, batches: 0, details: BTreeMap::new(),
+        created: 0, unchanged: 0, preserved: 0, conflicts: 0, batches: 0, details: BTreeMap::new(),
     };
     let pk_indices: Vec<usize> = spec.pk.iter().map(|pk| {
         spec.columns.iter().position(|col| col == pk).expect("known pk")
@@ -1068,6 +1073,7 @@ fn migrate_simple_stage(source: &Connection, store: &EventStore, preview: &Previ
         }
         let mut batch_created = 0i64;
         let mut batch_unchanged = 0i64;
+        let mut batch_preserved = 0i64;
         let batch_first_key = row_to_json_key(&rows[0], &pk_indices);
         let mut batch_last_key = String::new();
         {
@@ -1086,6 +1092,7 @@ fn migrate_simple_stage(source: &Connection, store: &EventStore, preview: &Previ
                     quote_ident(spec.target), select_cols.join(","), placeholders.join(","),
                 )).map_err(|_| Error::Storage)?;
                 for mut row in rows {
+                let source_key_json = row_to_json_key(&row, &pk_indices);
                 if let (Some(pi), Some(ai)) = (platform_idx, account_idx) {
                     if let SqlValue::Text(platform) = row[pi].clone() {
                         let account = match &row[ai] {
@@ -1111,14 +1118,19 @@ fn migrate_simple_stage(source: &Connection, store: &EventStore, preview: &Previ
                         batch_unchanged += 1;
                     }
                     Some(_) => {
-                        return Err(Error::Conflict(format!("{}:{}", spec.target, key_json)));
+                        if preview.options.preserve_existing {
+                            batch_preserved += 1;
+                            batch_unchanged += 1;
+                        } else {
+                            return Err(Error::Conflict(format!("{}:{}", spec.target, key_json)));
+                        }
                     }
                     None => {
                         insert.execute(params_from_iter(row.iter())).map_err(|_| Error::Storage)?;
                         batch_created += 1;
                     }
                 }
-                    batch_last_key = key_json;
+                    batch_last_key = source_key_json;
                     report.rows_processed += 1;
                 }
             }
@@ -1126,6 +1138,7 @@ fn migrate_simple_stage(source: &Connection, store: &EventStore, preview: &Previ
         }
         report.created += batch_created;
         report.unchanged += batch_unchanged;
+        report.preserved += batch_preserved;
         report.batches += 1;
         budgets.consume()?;
         after = cursor_pk_values(&batch_last_key);
@@ -1268,12 +1281,12 @@ fn migrate_messages_stage(source: &Connection, store: &EventStore, preview: &Pre
             let parsed: MessageCursor = serde_json::from_str(&row.cursor).unwrap_or_default();
             (parsed, StageReport {
                 stage: "messages".into(), table: "messages".into(), rows_processed: 0,
-                created: 0, unchanged: 0, conflicts: 0, batches: 0, details: BTreeMap::new(),
+                created: 0, unchanged: 0, preserved: 0, conflicts: 0, batches: 0, details: BTreeMap::new(),
             })
         }
         _ => (MessageCursor::default(), StageReport {
             stage: "messages".into(), table: "messages".into(), rows_processed: 0,
-            created: 0, unchanged: 0, conflicts: 0, batches: 0, details: BTreeMap::new(),
+            created: 0, unchanged: 0, preserved: 0, conflicts: 0, batches: 0, details: BTreeMap::new(),
         }),
     };
     let titles: BTreeMap<(String, String, String), String> = {
@@ -1382,6 +1395,7 @@ fn migrate_messages_stage(source: &Connection, store: &EventStore, preview: &Pre
         let mut processed_rows = 0i64;
         let mut batch_created = 0i64;
         let mut batch_unchanged = 0i64;
+        let mut batch_preserved = 0i64;
         let mut pending: BTreeMap<(String, String), (Vec<NormalizedMessage>, Vec<MessageMeta>, Vec<String>)> =
             BTreeMap::new();
         {
@@ -1411,13 +1425,22 @@ fn migrate_messages_stage(source: &Connection, store: &EventStore, preview: &Pre
                 }
                 let mapped_account = preview.options.mapped_account(platform, &row.account_id);
                 let title = titles.get(&(
+                    platform.to_owned(), mapped_account.clone(), row.conversation_id.clone(),
+                )).or_else(|| titles.get(&(
                     platform.to_owned(), row.account_id.clone(), row.conversation_id.clone(),
-                )).map(|value| truncate_utf8(value, 1024));
+                ))).map(|value| truncate_utf8(value, 1024));
                 let existing: Option<TargetMessage> = lookup.query_row(
                     (platform, &mapped_account, &row.id), target_message_row,
                 ).optional().map_err(|_| Error::Storage)?;
                 if let Some(target) = existing {
                     if same_source_target(row, &mapped_account, &target, title.as_ref()) {
+                        batch_unchanged += 1;
+                        processed_rows += 1;
+                        *count += 1;
+                        continue;
+                    }
+                    if preview.options.preserve_existing {
+                        batch_preserved += 1;
                         batch_unchanged += 1;
                         processed_rows += 1;
                         *count += 1;
@@ -1479,6 +1502,7 @@ fn migrate_messages_stage(source: &Connection, store: &EventStore, preview: &Pre
         report.rows_processed += processed_rows;
         report.created += batch_created;
         report.unchanged += batch_unchanged;
+        report.preserved += batch_preserved;
         report.batches += 1;
         budgets.consume()?;
         let cursor_json = serde_json::to_string(&cursor).unwrap_or_default();
@@ -1558,8 +1582,9 @@ pub fn commit(source_path: &Path, target_dir: &Path, confirmation: &str, request
             let moments_preview = moments_local_sync::legacy::preview_legacy(
                 source_path, target_dir, &target_account,
             ).map_err(|_| Error::Invalid("moments preview failed"))?;
-            let moments_receipt = moments_local_sync::legacy::commit_legacy(
+            let moments_receipt = moments_local_sync::legacy::commit_legacy_preserve(
                 source_path, target_dir, &target_account, &moments_preview.confirmation,
+                options.preserve_existing,
             ).map_err(|error| match error {
                 moments_local_sync::Error::Conflict => Error::Conflict("moments".into()),
                 _ => Error::Storage,
@@ -1569,6 +1594,7 @@ pub fn commit(source_path: &Path, target_dir: &Path, confirmation: &str, request
             details.insert("posts_created".into(), moments_receipt.posts_created as i64);
             details.insert("media_created".into(), moments_receipt.media_created as i64);
             details.insert("unchanged_posts".into(), moments_receipt.unchanged as i64);
+            details.insert("preserved_posts".into(), moments_receipt.preserved as i64);
             details.insert("source_account".into(), 0);
             let cursor = serde_json::json!({"target_account": target_account}).to_string();
             let batch_key = sha256_hex(format!("{}|moments|{}", confirmation, target_account).as_bytes());
@@ -1578,7 +1604,9 @@ pub fn commit(source_path: &Path, target_dir: &Path, confirmation: &str, request
             stages.push(StageReport {
                 stage: "moments".into(), table: "moments_posts+moments_media".into(),
                 rows_processed, created: moments_receipt.posts_created as i64,
-                unchanged: moments_receipt.unchanged as i64, conflicts: 0, batches: 1, details,
+                unchanged: moments_receipt.unchanged as i64,
+                preserved: moments_receipt.preserved as i64,
+                conflicts: 0, batches: 1, details,
             });
             budgets.consume()?;
         }
@@ -1637,6 +1665,7 @@ pub fn commit(source_path: &Path, target_dir: &Path, confirmation: &str, request
     totals.insert("rows_processed".into(), stages.iter().map(|s| s.rows_processed).sum());
     totals.insert("created".into(), stages.iter().map(|s| s.created).sum());
     totals.insert("unchanged".into(), stages.iter().map(|s| s.unchanged).sum());
+    totals.insert("preserved".into(), stages.iter().map(|s| s.preserved).sum());
     totals.insert("conflicts".into(), stages.iter().map(|s| s.conflicts).sum());
     totals.insert("batches".into(), stages.iter().map(|s| s.batches).sum());
     Ok(ImportReport {
@@ -1877,6 +1906,115 @@ mod tests {
         let store2 = EventStore::open(&live2).unwrap();
         assert_eq!(store2.read_connection().unwrap().query_row(
             "SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn preserve_existing_keeps_live_rows_and_imports_new_rows_while_default_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = fixture(dir.path());
+        let (live, store) = target(dir.path());
+        let base = Options::default();
+        let first_plan = preview(&source, &live, &base).unwrap();
+        commit(&source, &live, &first_plan.confirmation, &base).unwrap();
+        store.write_connection().unwrap().execute_batch(
+            "UPDATE conversations SET title='live title', last_timestamp=999, message_count=99
+               WHERE platform='wechat' AND account_id='wxid_src' AND id='wxid_peer';
+             UPDATE contacts SET name='live contact'
+               WHERE platform='wechat' AND account_id='wxid_src' AND id='wxid_peer';
+             UPDATE messages SET text='live message'
+               WHERE platform='wechat' AND account_id='wxid_src' AND id='wx:1';
+             UPDATE native_moments_v1 SET text='live moment',
+               source_hash='0000000000000000000000000000000000000000000000000000000000000000'
+               WHERE account_id='wxid_src' AND post_id='-1';",
+        ).unwrap();
+        Connection::open(&source).unwrap().execute_batch(
+            "INSERT INTO conversations VALUES
+               ('wechat','wxid_src','wxid_new','New Chat','private',NULL,1,'new',500,1,NULL);
+             INSERT INTO contacts VALUES
+               ('wechat','wxid_src','wxid_new','New Contact',NULL,'contact','{}');
+             INSERT INTO messages(platform,account_id,id,conversation_id,sender_id,sender_name,timestamp,type,text,is_self,media_url,file_name,raw_type,preview,extra)
+               VALUES('wechat','wxid_src','wx:new','wxid_new','wxid_peer','Peer',500,'text','new message',0,NULL,NULL,'1','new message',NULL);
+             INSERT INTO moments_posts VALUES
+               ('wxid_src','-3',1700000003,'wxid_peer','{\"id\":\"-3\",\"nickname\":\"Peer\",\"createTime\":1700000003,\"contentDesc\":\"moment three\",\"type\":3,\"likes\":[],\"comments\":[],\"location\":{}}');
+             INSERT INTO moments_media VALUES
+               ('wxid_src','-3',0,'{\"type\":\"image\",\"local_available\":false}',NULL);",
+        ).unwrap();
+        let default_plan = preview(&source, &live, &base).unwrap();
+        let error = commit(&source, &live, &default_plan.confirmation, &base).unwrap_err();
+        assert!(matches!(error, Error::Conflict(_)), "{error}");
+        let preserve = Options { preserve_existing: true, ..Default::default() };
+        let preserve_plan = preview(&source, &live, &preserve).unwrap();
+        let report = commit(&source, &live, &preserve_plan.confirmation, &preserve).unwrap();
+        assert!(!report.partial);
+        assert!(report.totals["preserved"] >= 4, "{:?}", report.totals);
+        let db = store.read_connection().unwrap();
+        let (title, ts, count): (String, i64, i64) = db.query_row(
+            "SELECT title,last_timestamp,message_count FROM conversations
+             WHERE platform='wechat' AND account_id='wxid_src' AND id='wxid_peer'",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!((title.as_str(), ts, count), ("live title", 999, 99));
+        assert_eq!(db.query_row(
+            "SELECT name FROM contacts WHERE platform='wechat' AND account_id='wxid_src' AND id='wxid_peer'",
+            [], |r| r.get::<_, String>(0),
+        ).unwrap(), "live contact");
+        assert_eq!(db.query_row(
+            "SELECT text FROM messages WHERE platform='wechat' AND account_id='wxid_src' AND id='wx:1'",
+            [], |r| r.get::<_, String>(0),
+        ).unwrap(), "live message");
+        assert_eq!(db.query_row(
+            "SELECT text FROM native_moments_v1 WHERE account_id='wxid_src' AND post_id='-1'",
+            [], |r| r.get::<_, String>(0),
+        ).unwrap(), "live moment");
+        assert_eq!(db.query_row(
+            "SELECT COUNT(*) FROM conversations WHERE platform='wechat' AND account_id='wxid_src' AND id='wxid_new'",
+            [], |r| r.get::<_, i64>(0),
+        ).unwrap(), 1);
+        assert_eq!(db.query_row(
+            "SELECT COUNT(*) FROM messages WHERE platform='wechat' AND account_id='wxid_src' AND id='wx:new'",
+            [], |r| r.get::<_, i64>(0),
+        ).unwrap(), 1);
+        assert_eq!(db.query_row(
+            "SELECT COUNT(*) FROM native_moments_v1 WHERE account_id='wxid_src' AND post_id='-3'",
+            [], |r| r.get::<_, i64>(0),
+        ).unwrap(), 1);
+        drop(db);
+        let rerun = commit(&source, &live, &preserve_plan.confirmation, &preserve).unwrap();
+        assert_eq!(rerun.totals["created"], 0);
+    }
+
+    #[test]
+    fn mapped_account_cursor_uses_source_keys_across_simple_batch_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = fixture(dir.path());
+        Connection::open(&source).unwrap().execute_batch(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2000)
+             INSERT INTO conversations
+             SELECT 'wechat','wxid_src','bulk-'||printf('%04d',x),'Bulk','private',
+                    NULL,1,'bulk',100+x,1,NULL FROM n;",
+        ).unwrap();
+        let (live, _store) = target(dir.path());
+        let options = Options {
+            account_map: BTreeMap::from([("wechat:wxid_src".into(), "wxid_target".into())]),
+            preserve_existing: true,
+            ..Default::default()
+        };
+        let plan = preview(&source, &live, &options).unwrap();
+        let report = commit(&source, &live, &plan.confirmation, &options).unwrap();
+        assert!(!report.partial);
+        let conversations = report.stages.iter().find(|s| s.stage == "conversations").unwrap();
+        assert_eq!(conversations.rows_processed, 2005);
+        assert_eq!(conversations.created, 2005);
+        let store = EventStore::open(&live).unwrap();
+        let db = store.read_connection().unwrap();
+        assert_eq!(db.query_row(
+            "SELECT COUNT(*) FROM conversations WHERE platform='wechat' AND account_id='wxid_target'",
+            [], |r| r.get::<_, i64>(0),
+        ).unwrap(), 2002);
+        assert_eq!(db.query_row(
+            "SELECT COUNT(*) FROM conversations WHERE platform='email' AND account_id='mail@example.invalid'",
+            [], |r| r.get::<_, i64>(0),
+        ).unwrap(), 1);
     }
 
     #[test]

@@ -2441,9 +2441,9 @@ mod tests {
             .write_connection()
             .unwrap()
             .execute_batch(
-                "INSERT INTO native_message_embeddings(index_id,platform,account_id,message_id,model_id,content_hash,vector)
-                 VALUES(1,'wechat','wxid_fixture','a','fixture',X'00',X'00'),
-                       (2,'wechat','wxid_fixture','b','fixture',X'00',X'00');
+                "UPDATE native_message_embeddings
+                 SET model_id='fixture', content_hash=X'00', vector=X'00'
+                 WHERE platform='wechat' AND account_id='wxid_fixture';
                  INSERT INTO native_message_fts(rowid,text) VALUES(1,'one'),(2,'two');",
             )
             .unwrap();

@@ -31,6 +31,8 @@ const SCHEMA: &str = "
     );
     CREATE INDEX IF NOT EXISTS native_message_embeddings_model
         ON native_message_embeddings(model_id, platform, account_id);
+    CREATE INDEX IF NOT EXISTS native_message_embeddings_pending
+        ON native_message_embeddings(model_id, index_id);
     CREATE VIRTUAL TABLE IF NOT EXISTS native_message_fts
         USING fts5(text, content='', contentless_delete=1, tokenize='trigram');
     CREATE TRIGGER IF NOT EXISTS native_message_embedding_insert AFTER INSERT ON messages
@@ -297,10 +299,56 @@ pub(crate) fn prepare(events: &EventStore) -> IndexResult<()> {
         .map_err(|_| INDEX_ERROR)?;
     events.verify_connection(&tx).map_err(|_| INDEX_ERROR)?;
     tx.execute_batch(SCHEMA).map_err(|_| INDEX_ERROR)?;
+    backfill_queue(&tx).map_err(|_| INDEX_ERROR)?;
     tx.commit().map_err(|_| INDEX_ERROR)
 }
 
+fn backfill_queue(db: &Connection) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO native_message_embeddings(platform,account_id,message_id)
+         SELECT platform,account_id,id FROM messages
+         WHERE text IS NOT NULL AND text<>''",
+        [],
+    )?;
+    Ok(())
+}
+
+fn stale_model_pending(db: &Connection, scope: Scope<'_>, model_id: &str)
+    -> rusqlite::Result<bool>
+{
+    let (predicates, mut args) = scope.predicates("e");
+    args.insert(0, Sql::Text(model_id.to_owned()));
+    let sql = format!(
+        "SELECT EXISTS(
+           SELECT 1 FROM native_message_embeddings e
+           INDEXED BY native_message_embeddings_model
+           WHERE e.model_id IS NOT NULL AND e.model_id <> ?{predicates} LIMIT 1)"
+    );
+    db.query_row(&sql, params_from_iter(args), |row| row.get::<_, i64>(0))
+        .map(|value| value != 0)
+}
+
 fn pending(db: &Connection, scope: Scope<'_>, model: Option<&Model>) -> rusqlite::Result<i64> {
+    if installed(db)? {
+        let (predicates, mut args) = scope.predicates("e");
+        let sql = if let Some(model) = model {
+            if stale_model_pending(db, scope, model.id())? {
+                args.insert(0, Sql::Text(model.id().to_owned()));
+                format!(
+                    "SELECT count(*) FROM native_message_embeddings e
+                     WHERE (e.model_id IS NULL OR e.model_id <> ?){predicates}"
+                )
+            } else {
+                format!(
+                    "SELECT count(*) FROM native_message_embeddings e
+                     WHERE e.model_id IS NULL{predicates}"
+                )
+            }
+        } else {
+            format!("SELECT count(*) FROM native_message_embeddings e WHERE 1=1{predicates}")
+        };
+        return db.query_row(&sql, params_from_iter(args), |row| row.get(0));
+    }
     let (predicates, args) = scope.predicates("m");
     let total: i64 = db.query_row(
         &format!(
@@ -351,6 +399,7 @@ pub(crate) fn build(
     events.verify_connection(&tx).map_err(|_| INDEX_ERROR)?;
     if !installed(&tx).map_err(|_| INDEX_ERROR)? {
         tx.execute_batch(SCHEMA).map_err(|_| INDEX_ERROR)?;
+        backfill_queue(&tx).map_err(|_| INDEX_ERROR)?;
     }
     let (processed, indexed) =
         build_batch(&tx, model, scope, limit, queued_only).map_err(|_| INDEX_ERROR)?;
@@ -370,19 +419,38 @@ fn build_batch(
     queued_only: bool,
 ) -> rusqlite::Result<(usize, usize)> {
     let keys = {
-        let (predicates, mut args) = scope.predicates(if queued_only { "e" } else { "m" });
+        let (predicates, mut args) = scope.predicates("e");
+        let stale = if queued_only {
+            false
+        } else {
+            stale_model_pending(db, scope, model.id())?
+        };
         let sql = if queued_only {
             format!(
-                "SELECT e.platform,e.account_id,e.message_id,0 FROM native_message_embeddings e
-                WHERE e.model_id IS NULL {predicates} ORDER BY e.index_id LIMIT ?"
+                "SELECT e.platform,e.account_id,e.message_id,0
+                 FROM native_message_embeddings e
+                 JOIN messages m ON m.platform=e.platform AND m.account_id=e.account_id AND m.id=e.message_id
+                 WHERE e.model_id IS NULL AND m.text IS NOT NULL AND m.text<>'' {predicates}
+                 LIMIT ?"
+            )
+        } else if !stale {
+            format!(
+                "SELECT e.platform,e.account_id,e.message_id,0
+                 FROM native_message_embeddings e
+                 JOIN messages m ON m.platform=e.platform AND m.account_id=e.account_id AND m.id=e.message_id
+                 WHERE e.model_id IS NULL AND m.text IS NOT NULL AND m.text<>'' {predicates}
+                 LIMIT ?"
             )
         } else {
             args.insert(0, Sql::Text(model.id().to_owned()));
-            format!("SELECT m.platform,m.account_id,m.id,e.content_hash IS NOT NULL FROM messages m
-                LEFT JOIN native_message_embeddings e ON e.platform=m.platform AND e.account_id=m.account_id
-                    AND e.message_id=m.id
-                WHERE e.model_id IS NOT ? AND m.text IS NOT NULL AND m.text<>'' {predicates}
-                ORDER BY m.rowid LIMIT ?")
+            format!(
+                "SELECT e.platform,e.account_id,e.message_id,e.content_hash IS NOT NULL
+                 FROM native_message_embeddings e
+                 JOIN messages m ON m.platform=e.platform AND m.account_id=e.account_id AND m.id=e.message_id
+                 WHERE (e.model_id IS NULL OR e.model_id <> ?)
+                   AND m.text IS NOT NULL AND m.text<>'' {predicates}
+                 LIMIT ?"
+            )
         };
         args.push(Sql::Integer(limit as i64));
         let mut stmt = db.prepare(&sql)?;

@@ -22,6 +22,7 @@ pub struct Receipt {
     pub posts_created: usize,
     pub media_created: usize,
     pub unchanged: usize,
+    pub preserved: usize,
     pub account_id: String,
 }
 
@@ -304,6 +305,12 @@ pub fn preview_legacy(source: &Path, directory: &Path, account: &str) -> Result<
 pub fn commit_legacy(source: &Path, directory: &Path, account: &str, confirmation: &str)
     -> Result<Receipt>
 {
+    commit_legacy_preserve(source, directory, account, confirmation, false)
+}
+
+pub fn commit_legacy_preserve(source: &Path, directory: &Path, account: &str,
+    confirmation: &str, preserve_existing: bool) -> Result<Receipt>
+{
     if confirmation.len() != 64 || !confirmation.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::Input);
     }
@@ -316,7 +323,7 @@ pub fn commit_legacy(source: &Path, directory: &Path, account: &str, confirmatio
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| Error::Archive)?;
     let mut receipt = Receipt {
         confirmation: confirmation.to_owned(), posts_created: 0, media_created: 0,
-        unchanged: 0, account_id: plan.account_id.clone(),
+        unchanged: 0, preserved: 0, account_id: plan.account_id.clone(),
     };
     for post in &plan.posts {
         let existing: Option<String> = tx.query_row(
@@ -325,6 +332,10 @@ pub fn commit_legacy(source: &Path, directory: &Path, account: &str, confirmatio
         ).optional()?;
         match existing {
             Some(hash) if hash == post.source_hash => { receipt.unchanged += 1; }
+            Some(_) if preserve_existing => {
+                receipt.preserved += 1;
+                receipt.unchanged += 1;
+            }
             Some(_) => return Err(Error::Conflict),
             None => {
                 let folded = search_folded(&post.parsed);

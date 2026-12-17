@@ -45,6 +45,7 @@ def add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-messages-per-platform", type=int)
     parser.add_argument("--account-map", type=Path)
     parser.add_argument("--sample-nonempty-text", action="store_true")
+    parser.add_argument("--preserve-existing", action="store_true")
     parser.add_argument("--batch-size", type=int, default=100)
     parser.add_argument("--max-batches", type=int)
 
@@ -59,6 +60,8 @@ def rust_options(args: argparse.Namespace) -> list[str]:
         options += ["--account-map", str(args.account_map)]
     if args.sample_nonempty_text:
         options.append("--sample-nonempty-text")
+    if args.preserve_existing:
+        options.append("--preserve-existing")
     if args.max_batches is not None:
         options += ["--max-batches", str(args.max_batches)]
     return options
@@ -196,7 +199,8 @@ def render_report(preview: dict, report_seconds: float) -> str:
         "",
         "Source rows with distinct primary keys are preserved as distinct rows; message content",
         "duplicates are reported, not silently collapsed. Existing destination primary-key",
-        "collisions with different content abort the commit without overwriting or deleting rows.",
+        "collisions with different content abort the commit without overwriting or deleting rows",
+        "unless --preserve-existing is selected, which preserves live target rows unchanged.",
         "",
         "## Media counts",
         "",
