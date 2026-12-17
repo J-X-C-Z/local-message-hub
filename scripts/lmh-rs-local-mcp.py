@@ -9,10 +9,111 @@ stdout/stderr or configuration files.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+
+
+def _find_legacy_root() -> Path | None:
+    base = Path.home() / "Documents" / "ChatGPT"
+    try:
+        directories = sorted((entry for entry in base.iterdir() if entry.is_dir()), key=lambda p: p.name)
+    except OSError:
+        return None
+    for directory in directories:
+        if (directory / "webui").is_dir():
+            return directory
+    for directory in directories:
+        if (directory / ".local" / "wechat.json").is_file():
+            return directory
+    return None
+
+
+def _legacy_config_args(legacy_root: Path | None) -> list[str]:
+    if legacy_root is None:
+        return []
+    args: list[str] = []
+    for flag, relative in (
+        ("--wechat-config", Path(".local") / "wechat.json"),
+        ("--qq-config", Path(".local") / "qq-local.json"),
+        ("--wecom-config", Path("integrations") / "wecom" / ".local" / "wecom.json"),
+    ):
+        path = legacy_root / relative
+        if path.is_file():
+            args += [flag, str(path)]
+    return args
+
+
+def _unprotect_current_user(ciphertext: bytes) -> bytes | None:
+    if os.name != "nt" or not ciphertext or len(ciphertext) > 64 * 1024:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class DataBlob(ctypes.Structure):
+            _fields_ = [
+                ("cbData", wintypes.DWORD),
+                ("pbData", ctypes.POINTER(ctypes.c_byte)),
+            ]
+
+        source_buffer = ctypes.create_string_buffer(ciphertext)
+        source = DataBlob(len(ciphertext), ctypes.cast(source_buffer, ctypes.POINTER(ctypes.c_byte)))
+        output = DataBlob()
+        crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+        crypt32.CryptUnprotectData.argtypes = [
+            ctypes.POINTER(DataBlob), ctypes.POINTER(wintypes.LPWSTR),
+            ctypes.POINTER(DataBlob), ctypes.c_void_p, ctypes.c_void_p,
+            wintypes.DWORD, ctypes.POINTER(DataBlob),
+        ]
+        crypt32.CryptUnprotectData.restype = wintypes.BOOL
+        if not crypt32.CryptUnprotectData(
+            ctypes.byref(source), None, None, None, None, 1, ctypes.byref(output)
+        ):
+            return None
+        try:
+            return ctypes.string_at(output.pbData, output.cbData)
+        finally:
+            kernel32.LocalFree(output.pbData)
+    except Exception:
+        return None
+
+
+def _wechat_env_from_payload(raw: bytes) -> dict[str, str]:
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    result: dict[str, str] = {}
+    key = payload.get("key")
+    if isinstance(key, str) and len(key) == 16 and all(32 <= ord(ch) <= 126 for ch in key):
+        result["LMH_WECHAT_IMAGE_KEY"] = key
+    xor = payload.get("xor")
+    if isinstance(xor, str):
+        try:
+            xor = int(xor, 16) if xor.lower().startswith("0x") else int(xor, 10)
+        except ValueError:
+            xor = None
+    if isinstance(xor, int) and not isinstance(xor, bool) and 0 <= xor <= 255:
+        result["LMH_WECHAT_IMAGE_XOR"] = str(xor)
+    return result
+
+
+def _load_wechat_secret_env(secrets_path: Path) -> dict[str, str]:
+    try:
+        if secrets_path.is_symlink() or not secrets_path.is_file() or secrets_path.stat().st_size > 64 * 1024:
+            return {}
+        plain = _unprotect_current_user(secrets_path.read_bytes())
+    except OSError:
+        return {}
+    return _wechat_env_from_payload(plain) if plain else {}
 
 
 def main() -> int:
@@ -44,7 +145,11 @@ def main() -> int:
         "--plugin-id", args.grant_id,
         "--embedding-model", str(model),
     ]
+    command += _legacy_config_args(_find_legacy_root())
     env = dict(os.environ, LMH_PLUGIN_TOKEN=token)
+    for key_name, value in _load_wechat_secret_env(root / ".data" / "secrets" / "wechat-image-key.dpapi").items():
+        if not env.get(key_name):
+            env[key_name] = value
     try:
         return subprocess.call(command, env=env, stdin=None, stdout=None, stderr=None)
     except OSError:
