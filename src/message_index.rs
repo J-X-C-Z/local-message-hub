@@ -649,6 +649,19 @@ mod tests {
             .unwrap();
         assert_eq!(hybrid["mode"], "hybrid");
         assert_eq!(hybrid["items"][0]["id"], "semantic");
+        let bounded = Query {
+            platform: "qq".into(),
+            account_id: "owner".into(),
+            q: "automobile".into(),
+            start: "0".into(),
+            end: "2".into(),
+            ..Query::default()
+        };
+        let bounded_hybrid = store
+            .ranked_search(&bounded, RankedSearch::Hybrid, Some(&embeddings))
+            .unwrap();
+        assert_eq!(bounded_hybrid["mode"], "hybrid");
+        assert_eq!(bounded_hybrid["items"][0]["id"], "semantic");
     }
 
     #[test]

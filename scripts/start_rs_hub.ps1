@@ -81,6 +81,43 @@ function Wait-PortClosed([string]$address, [int]$port) {
     throw "Port ${address}:${port} did not close"
 }
 
+function Sync-LegacyQuietPid {
+    if (-not $localData) { return }
+    $stateFile = Join-Path $localData "server.json"
+    if (-not (Test-Path -LiteralPath $stateFile -PathType Leaf)) { return }
+    $processes = @(Get-LiveProcesses)
+    if ($processes.Count -ne 1 -or -not (Test-LiveHealth)) { return }
+    $livePid = [int]$processes[0].ProcessId
+    $tempFile = $null
+    $backupFile = $null
+    try {
+        $state = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ([string]$state.url -ne "http://127.0.0.1:8766") { return }
+        if ([int]$state.pid -eq $livePid) { return }
+        $payload = "{`n  `"pid`": $livePid,`n  `"url`": `"http://127.0.0.1:8766`"`n}`n"
+        $tempFile = "$stateFile.$($PID).tmp"
+        $backupFile = "$stateFile.$($PID).bak"
+        [System.IO.File]::WriteAllText(
+            $tempFile, $payload, (New-Object System.Text.UTF8Encoding($false))
+        )
+        if (Test-Path -LiteralPath $stateFile) {
+            [System.IO.File]::Replace($tempFile, $stateFile, $backupFile, $true)
+        } else {
+            [System.IO.File]::Move($tempFile, $stateFile)
+        }
+        $tempFile = $null
+        if ($backupFile -and (Test-Path -LiteralPath $backupFile)) {
+            [System.IO.File]::Delete($backupFile)
+        }
+    } catch {
+        foreach ($leftover in @($tempFile, $backupFile)) {
+            if ($leftover -and (Test-Path -LiteralPath $leftover)) {
+                try { [System.IO.File]::Delete($leftover) } catch { }
+            }
+        }
+    }
+}
+
 function Ensure-Live {
     $processes = @(Get-LiveProcesses)
     if ($processes.Count -eq 1 -and (Test-LiveHealth)) {
@@ -388,6 +425,7 @@ if (-not $acquired) {
 
 try {
     Ensure-Live
+    Sync-LegacyQuietPid
     Ensure-Bridge
     Update-IncrementalIndex
 } finally {

@@ -22,7 +22,7 @@ const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_METADATA_BYTES: usize = 1024;
 const MAX_ID_BYTES: usize = 256;
 const MAX_EVENT_PAGE: usize = 100;
-const MAX_DATABASE_PAGES: i64 = 524_288; // 2 GiB with the fixed 4 KiB page size
+pub(crate) const MAX_DATABASE_PAGES: i64 = 2_097_152; // 8 GiB with the fixed 4 KiB page size
 const DEFAULT_MESSAGE_SCOPE_INDEX_SQL: &str = "CREATE INDEX native_messages_scope
              ON messages(platform, account_id, conversation_id, timestamp DESC)";
 
@@ -1675,6 +1675,20 @@ mod tests {
         let dir = private_dir();
         let store = EventStore::init(dir.path()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn write_connection_allows_eight_gib_archive() {
+        let (_dir, store) = initialized();
+        let db = store.write_connection().unwrap();
+        let page_size: i64 = db
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        let max_pages: i64 = db
+            .query_row("PRAGMA max_page_count", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(page_size, 4096);
+        assert_eq!(max_pages, 2_097_152);
     }
 
     fn row(id: &str, timestamp: i64, content: &str) -> NormalizedMessage {

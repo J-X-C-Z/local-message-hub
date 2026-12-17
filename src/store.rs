@@ -584,7 +584,8 @@ impl Store {
         }
         let mut filters = message_scope(q, false);
         append_message_metadata_filters(q, &mut filters)?;
-        if !has_ranked_index(&tx, &filters, model).map_err(ranked_sql_error)? {
+        let prefer_time_index = prefer_time_index(&tx, q).map_err(ranked_sql_error)?;
+        if !has_ranked_index(&tx, &filters, model, prefer_time_index).map_err(ranked_sql_error)? {
             let status = if has_any_ranked_index(&tx, &filters, model).map_err(ranked_sql_error)? {
                 "index_incomplete"
             } else {
@@ -595,11 +596,13 @@ impl Store {
         let Some(vector) = model.embed(&q.q) else {
             return fallback("query_out_of_vocabulary", Some(model.id()));
         };
-        let semantic = vector_candidates(&tx, &filters, model, &vector, deadline).map_err(ranked_sql_error)?;
+        let semantic = vector_candidates(&tx, &filters, model, &vector, deadline, prefer_time_index)
+            .map_err(ranked_sql_error)?;
         let ranked = match mode {
             RankedSearch::Semantic => semantic,
             RankedSearch::Hybrid => rrf(
-                &keyword_candidates(&tx, &filters, &q.q).map_err(ranked_sql_error)?, &semantic,
+                &keyword_candidates(&tx, &filters, &q.q, prefer_time_index).map_err(ranked_sql_error)?,
+                &semantic,
             ),
         };
         let total = ranked.len();
@@ -1288,8 +1291,17 @@ fn append_message_metadata_filters(q: &Query, conditions: &mut Conditions) -> Re
 
 const EMBEDDING_MESSAGE: &str = "e.platform=m.platform AND e.account_id=m.account_id AND e.message_id=m.id";
 
-fn has_ranked_index(db: &Connection, filters: &Conditions, model: &Model) -> rusqlite::Result<bool> {
-    let sql = format!("SELECT NOT EXISTS(SELECT 1 FROM messages m
+fn prefer_time_index(db: &Connection, q: &Query) -> rusqlite::Result<bool> {
+    let time_bounded = !q.start.trim().is_empty() || !q.end.trim().is_empty();
+    let conversation_scoped = !q.conversation_id.is_empty() || !q.conversation_ids.is_empty();
+    Ok(time_bounded && !conversation_scoped && index_exists(db, "native_messages_order")?)
+}
+
+fn has_ranked_index(
+    db: &Connection, filters: &Conditions, model: &Model, prefer_time_index: bool,
+) -> rusqlite::Result<bool> {
+    let index_hint = if prefer_time_index { " INDEXED BY native_messages_order" } else { "" };
+    let sql = format!("SELECT NOT EXISTS(SELECT 1 FROM messages m{index_hint}
         LEFT JOIN native_message_embeddings e ON {EMBEDDING_MESSAGE}
         WHERE m.text IS NOT NULL AND m.text<>''
           AND (e.model_id IS NULL OR e.model_id<>? OR e.content_hash IS NULL)
@@ -1314,7 +1326,9 @@ fn ranked_sql_error(error: rusqlite::Error) -> StoreError {
     }
 }
 
-fn keyword_candidates(db: &Connection, filters: &Conditions, term: &str) -> rusqlite::Result<Vec<i64>> {
+fn keyword_candidates(
+    db: &Connection, filters: &Conditions, term: &str, prefer_time_index: bool,
+) -> rusqlite::Result<Vec<i64>> {
     let mut filters = filters.clone();
     filters.push("m.text LIKE ? ESCAPE '\\'", like(term));
     let mut ids = Vec::new();
@@ -1334,7 +1348,8 @@ fn keyword_candidates(db: &Connection, filters: &Conditions, term: &str) -> rusq
             WHERE {EMBEDDING_MESSAGE} AND e.content_hash IS NOT NULL)"));
     }
     if ids.len() < RANKED_CANDIDATES {
-        let sql = format!("SELECT m.rowid FROM messages m {} ORDER BY m.timestamp DESC,m.rowid DESC LIMIT ?",
+        let index_hint = if prefer_time_index { " INDEXED BY native_messages_order" } else { "" };
+        let sql = format!("SELECT m.rowid FROM messages m{index_hint} {} ORDER BY m.timestamp DESC,m.rowid DESC LIMIT ?",
             filters.sql());
         filters.values.push(Sql::Integer((RANKED_CANDIDATES - ids.len()) as i64));
         let mut stmt = db.prepare(&sql)?;
@@ -1368,10 +1383,12 @@ impl PartialOrd for VectorHit {
 
 fn vector_candidates(
     db: &Connection, filters: &Conditions, model: &Model, query: &[u8], deadline: Instant,
+    prefer_time_index: bool,
 ) -> rusqlite::Result<Vec<i64>> {
     // shortcut: exact cosine scans scoped vectors under the search deadline, use a vector index if large archives hit it routinely.
     // Drive from messages so date/conversation filters stay index-bounded on large archives.
-    let sql = format!("SELECT m.rowid,m.timestamp,e.vector FROM messages m
+    let index_hint = if prefer_time_index { " INDEXED BY native_messages_order" } else { "" };
+    let sql = format!("SELECT m.rowid,m.timestamp,e.vector FROM messages m{index_hint}
         CROSS JOIN native_message_embeddings e ON {EMBEDDING_MESSAGE}
         WHERE e.model_id=? AND length(e.vector)=? {}",
         filters.and_sql());
@@ -1896,6 +1913,29 @@ mod tests {
             Some(0)
         );
         assert!(parse_bound("1970-02-30", false).is_err());
+    }
+
+    #[test]
+    fn time_bounded_account_queries_prefer_timestamp_index_without_conversation() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages(timestamp INTEGER);
+             CREATE INDEX native_messages_order ON messages(timestamp DESC);",
+        )
+        .unwrap();
+        let q = Query {
+            platform: "wechat".into(),
+            account_id: "a".into(),
+            start: "2024-01-01".into(),
+            ..Default::default()
+        };
+        assert!(prefer_time_index(&db, &q).unwrap());
+        let scoped = Query { conversation_id: "room".into(), ..q.clone() };
+        assert!(!prefer_time_index(&db, &scoped).unwrap());
+        let undated = Query { start: String::new(), ..q.clone() };
+        assert!(!prefer_time_index(&db, &undated).unwrap());
+        let no_index = Connection::open_in_memory().unwrap();
+        assert!(!prefer_time_index(&no_index, &q).unwrap());
     }
 
     #[test]

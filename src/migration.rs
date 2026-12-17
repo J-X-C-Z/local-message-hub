@@ -188,7 +188,7 @@ pub fn project_snapshot(source_path: &Path, directory: &Path) -> Result<Projecti
     )?;
     db.pragma_update(None, "trusted_schema", false)?;
     db.pragma_update(None, "synchronous", "FULL")?;
-    db.pragma_update(None, "max_page_count", 524_288)?;
+    db.pragma_update(None, "max_page_count", crate::events::MAX_DATABASE_PAGES)?;
     let deadline = Instant::now() + Duration::from_secs(120);
     db.progress_handler(2048, Some(move || Instant::now() > deadline));
     let mut input_uri = url::Url::from_file_path(source.path()).map_err(|()| ProjectError::Unsupported)?;
