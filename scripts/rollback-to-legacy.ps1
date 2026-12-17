@@ -127,6 +127,13 @@ if ($Apply) {
                 $_.CommandLine -and $_.CommandLine -like ('*' + $manifest.rustRoot + '*')
             } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         }
+        if ($manifest.legacyRoot) {
+            $legacyState = Join-Path $manifest.legacyRoot '.local\server.json'
+            if (Test-Path -LiteralPath $legacyState) {
+                [IO.File]::Delete($legacyState)
+                $actions.Add('remove-legacy-runtime-state:server.json')
+            }
+        }
         try { Start-ScheduledTask -TaskName 'LocalMessageHub-Watchdog' -ErrorAction Stop } catch {}
         $actions.Add('legacy-watchdog:started')
     }
